@@ -220,6 +220,7 @@ def _response(url, *, key=None, data=None, content_type=None, timeout=180, extra
     connection = http.client.HTTPConnection(host, port, timeout=timeout)
     stream = None
     request_id = None
+    started_request = False
     try:
         for address in addresses:
             try:
@@ -240,11 +241,14 @@ def _response(url, *, key=None, data=None, content_type=None, timeout=180, extra
             headers["Content-Type"] = content_type
         if extra_headers:
             headers.update(extra_headers)
+        started_request = True
         connection.request("POST" if submission else "GET", target, data, headers)
         response = connection.getresponse()
         request_id = _safe_id(response.getheader("x-request-id"))
         yield response
     except (OSError, http.client.HTTPException):
+        if submission and not started_request:
+            raise ProviderError(502, "未能与模型服务建立连接，请核对地址、网络和 TLS 证书。本次请求尚未发送。") from None
         message = "模型请求已中断，结果待核对。" if submission else "读取模型服务响应失败。"
         raise ProviderError(502, message, uncertain=submission, request_id=request_id) from None
     finally:
@@ -269,19 +273,29 @@ def _read(response, limit, submission=False):
     return data
 
 
+def _reported_image_policy(detail):
+    if not isinstance(detail, dict):
+        return False
+    policy_codes = {"content_policy_violation", "content_filter", "moderation_blocked", "safety_violation",
+                    "image_safety_violation", "image_content_policy_violation", "responsibleaipolicyviolation"}
+    return any(str(section.get(key) or "").lower() in policy_codes
+               for section in (detail, detail.get("innererror"), detail.get("inner_error"))
+               if isinstance(section, dict) for key in ("code", "type"))
+
+
 def _image_rejection_message(detail, status):
     """Describe only known upstream codes and fields, never echo the response body."""
-    code = str(detail.get("code") or "").lower()
-    kind = str(detail.get("type") or "").lower()
     field = str(detail.get("param") or "").lower()
-    policy_codes = {"content_policy_violation", "content_filter", "moderation_blocked", "safety_violation",
-                    "image_safety_violation", "image_content_policy_violation"}
-    if code in policy_codes or kind in policy_codes:
+    if _reported_image_policy(detail):
         return f"上游报告内容审核拒绝（HTTP {status}）。服务未说明具体触发项。", True
+    if status == 403:
+        return "上游拒绝访问生图接口（HTTP 403）。请管理员核对该模型及接口的访问权限。", False
     if field in {"image", "image[]", "images", "reference_images", "mask"}:
         return f"上游拒绝了参考图、输入图片或蒙版字段（HTTP {status}）。请核对当前模型支持的输入格式、数量和尺寸。", False
     if field in {"size", "image_size", "aspect_ratio", "resolution", "width", "height"}:
         return f"上游拒绝了输出尺寸字段（HTTP {status}）。请核对当前模型支持的尺寸。", False
+    if field in {"output_format", "frame_count", "frame_duration_ms"}:
+        return f"上游拒绝了输出格式或动图参数（HTTP {status}）。请核对当前模型的原生格式和帧数设置。", False
     return f"上游拒绝了生图请求（HTTP {status}），未能确认具体原因。", False
 
 
@@ -292,7 +306,7 @@ def _status_error(response, submission=False, *, image_request=False):
         400: "模型服务拒绝了请求参数。",
         401: "模型服务拒绝了当前 API Key。",
         402: "模型服务额度不足。",
-        403: "当前 API Key 没有该接口或模型的权限。",
+        403: "上游拒绝访问生图接口（HTTP 403）。请管理员核对访问权限。" if image_request else "当前 API Key 没有该接口或模型的权限。",
         404: "模型服务找不到该接口或模型，请核对地址和模型 ID。",
         408: "模型服务响应超时，请核对任务结果。",
         422: "模型服务拒绝了输入内容或格式。",
@@ -313,8 +327,7 @@ def _status_error(response, submission=False, *, image_request=False):
                 fields = value.get("error", value) if isinstance(value, dict) else None
                 fields = fields if isinstance(fields, dict) else {}
                 message, policy_blocked = _image_rejection_message(fields, status)
-                if status != 403 or policy_blocked:
-                    error = ProviderError(status, message, request_id=request_id)
+                error = ProviderError(status, message, request_id=request_id)
             if status in (400, 422) and not policy_blocked:
                 error.size_rejection = _size_rejection(detail)
                 error.tools_unsupported = _tools_unsupported(detail)
@@ -575,6 +588,8 @@ def recover_image(config, url, output_format=None):
 
 def _image_result(value, config, receipt, output_format=None):
     request_id = receipt.get("requestId")
+    if _reported_image_policy(value.get("error")):
+        raise ProviderError(422, "上游在图片结果中报告内容审核拒绝。服务未说明具体触发项。", request_id=request_id)
     entries = value.get("data")
     if isinstance(entries, list):
         for item in entries:
@@ -643,7 +658,9 @@ def _stream_image(config, endpoint, payload, images, mask, receipt, on_preview):
             except (ValueError, UnicodeError):
                 raise ProviderError(502, "模型返回了无效的流式图片。", True, request_id) from None
             saw_event = True
-            if not isinstance(event, dict) or event.get("error") or named_event == "error":
+            if isinstance(event, dict) and _reported_image_policy(event.get("error") or event):
+                raise ProviderError(422, "上游在图片响应流中报告内容审核拒绝。服务未说明具体触发项。", request_id=request_id)
+            if not isinstance(event, dict) or event.get("error") or named_event == "error" or event.get("type") == "error":
                 raise ProviderError(502, "模型服务在流式响应中报告了错误，未保存成品。", True, request_id)
             kind = event.get("type") or named_event
             if kind in ("image_generation.completed", "image_edit.completed"):

@@ -129,9 +129,11 @@ const workspaceProjects = (() => {
     const current = syncOwner();
     const binding = current.current;
     if (!binding || binding.project.id !== state.activeProjectId) return;
-    if (binding.blocked) throw Object.assign(new Error("当前 PPT 项目存在版本冲突或已归档。请新建 PPT 项目并勾选带入当前草稿后保存。"), {projectConflict: true});
     const draft = workspaceDraft("ppt");
     const serialized = snapshot(draft);
+    if (binding.blocked && (serialized !== binding.snapshot || ui.route === "ppt")) {
+      throw Object.assign(new Error("当前 PPT 项目存在版本冲突或已归档。请新建 PPT 项目并勾选带入当前草稿后保存。"), {projectConflict: true});
+    }
     if (serialized === binding.snapshot) return;
     try {
       const {project} = await api(`projects/${encodeURIComponent(binding.project.id)}`, "PUT",
@@ -209,17 +211,74 @@ const workspaceProjects = (() => {
     notify(method === "POST" ? "素材已加入项目。" : "已解除素材关联。");
   }
 
-  function projectForm(draft) {
+  function projectForm(draft, modal = false) {
     const project = draft.project;
-    return `<form class="commercial-form stack" data-project="project">
-      <h3>${project ? "编辑项目" : "新建 PPT 项目"}</h3>
-      <div class="commercial-fields">
-        <label class="field">项目名称<input class="input" name="name" value="${esc(project?.name || "")}" maxlength="80" placeholder="输入项目名称" required></label>
-        <label class="field">项目说明<textarea class="textarea" name="description" maxlength="500">${esc(project?.description || "")}</textarea></label>
-        ${project ? "" : '<label class="commercial-check"><input type="checkbox" name="copy">带入当前 PPT 草稿和资料</label>'}
+    const copyCaption = modal
+      ? '<span><strong id="ppt-project-copy-label">带入当前 PPT 草稿和资料</strong><small id="ppt-project-copy-note">原草稿会保留，带入的内容可在新项目中编辑。</small></span>'
+      : "带入当前 PPT 草稿和资料";
+    return `<form class="${modal ? "ppt-new-project-form" : "commercial-form stack"}" data-project="project">
+      ${modal ? '<header class="ppt-new-project-header"><h2 id="ppt-new-project-title">新建 PPT 项目</h2></header>' : `<h3>${project ? "编辑项目" : "新建 PPT 项目"}</h3>`}
+      <div class="${modal ? "ppt-new-project-fields" : "commercial-fields"}">
+        <label class="field">项目名称<input class="input" name="name" value="${esc(project?.name || "")}" maxlength="80" placeholder="输入项目名称" ${modal ? "autofocus" : ""} required></label>
+        <label class="field"><span>项目说明${modal ? ' <small class="meta">（选填）</small>' : ""}</span><textarea class="textarea" name="description" maxlength="500">${esc(project?.description || "")}</textarea></label>
+        ${project ? "" : `<label class="${modal ? "ppt-new-project-copy" : "commercial-check"}">
+          <input type="checkbox" name="copy" ${modal ? 'aria-labelledby="ppt-project-copy-label" aria-describedby="ppt-project-copy-note"' : ""}>${copyCaption}
+        </label>`}
+        ${modal ? '<p class="ppt-new-project-error" role="alert" hidden></p>' : ""}
       </div>
-      <div class="row"><button class="btn btn-primary" type="submit">${project ? "保存项目" : "创建并打开"}</button>${button("取消", "p-close", "", "ghost")}</div>
+      <div class="${modal ? "ppt-new-project-actions" : "row"}">
+        ${modal ? '<button class="btn btn-ghost" type="button" data-close>取消</button>' : ""}
+        <button class="btn btn-primary" type="submit">${project ? "保存项目" : "创建并打开"}</button>
+        ${modal ? "" : button("取消", "p-close", "", "ghost")}
+      </div>
     </form>`;
+  }
+
+  function pptProjectControls() {
+    const current = syncOwner();
+    const activeId = state.activeProjectId;
+    const choices = current.projects.filter(project => !project.archived && !project.deleted &&
+      (project.scope === "ppt" || project.scopes?.includes("ppt"))).map(project => [project.id, project.name]);
+    if (activeId && !choices.some(([id]) => id === activeId)) {
+      choices.unshift([activeId, current.current?.project.name || "当前 PPT 项目"]);
+    }
+    return `<label class="field ppt-project-choice">当前项目
+      <select class="input" data-field="ppt-project-switch" ${!current.owner || current.switching ? "disabled" : ""}>
+        ${options([["", current.owner ? "独立草稿" : "登录后选择项目"], ...choices], activeId)}
+      </select></label>
+      ${button("＋ 新建 PPT 项目", "p-create-in-ppt", "", "primary", `aria-haspopup="dialog" ${current.switching ? "disabled" : ""}`)}
+      <a class="btn btn-ghost" href="#projects">管理 PPT 项目</a>`;
+  }
+
+  function drawPptProjects() {
+    if (ui.route !== "ppt") return;
+    const panel = content.querySelector("#ppt-project-controls");
+    if (!panel) return;
+    const active = document.activeElement;
+    const focus = panel.contains(active) && (active.dataset.field === "ppt-project-switch" ? '[data-field="ppt-project-switch"]' :
+      active.dataset.action === "p-create-in-ppt" ? '[data-action="p-create-in-ppt"]' : "");
+    panel.innerHTML = pptProjectControls();
+    if (focus) panel.querySelector(focus)?.focus({preventScroll: true});
+    const editor = content.querySelector(".ppt-project-editor");
+    if (editor) editor.inert = data.switching;
+  }
+
+  function createFromPpt() {
+    if (ui.route !== "ppt" || !requireAccount(createFromPpt) || data.switching || !canSwitchPpt()) return;
+    const dialog = document.createElement("dialog");
+    const draft = {mode: "project"};
+    dialog.className = "ppt-new-project";
+    dialog.setAttribute("aria-labelledby", "ppt-new-project-title");
+    dialog.innerHTML = projectForm(draft, true);
+    dialog.querySelector("[data-close]").onclick = () => dialog.close();
+    dialog.addEventListener("cancel", event => { if (data.switching) event.preventDefault(); });
+    dialog.addEventListener("close", () => dialog.remove(), {once: true});
+    dialog.querySelector("form").addEventListener("submit", event => {
+      event.preventDefault();
+      submit(event.currentTarget, draft, dialog);
+    });
+    document.body.append(dialog);
+    dialog.showModal();
   }
 
   function templatesView() {
@@ -395,7 +454,19 @@ const workspaceProjects = (() => {
 
   async function refresh(route, redraw = false) {
     const current = syncOwner();
-    if (route === "ppt") return recoverProject(current);
+    if (route === "ppt") {
+      if (!current.owner) return;
+      const previous = current.projects;
+      const [list, recovery] = await Promise.allSettled([api("projects"), recoverProject(current)]);
+      if (data !== current) return;
+      if (list.status === "fulfilled" && current.projects === previous) {
+        current.projects = list.value.projects || [];
+        drawPptProjects();
+      }
+      if (recovery.status === "rejected") throw recovery.reason;
+      if (list.status === "rejected") throw list.reason;
+      return;
+    }
     if (route === "projects" && state.activeProjectId) await recoverProject(current);
     const endpoints = { projects: "projects", poster: "poster/projects", scenes: "templates", admin: "admin/templates" };
     if (!endpoints[route] || (["projects", "poster"].includes(route) && !current.owner) || (route === "admin" && account?.role !== "admin")) return;
@@ -464,7 +535,7 @@ const workspaceProjects = (() => {
   }
 
   function canSwitchPpt() {
-    if (pending.has("ppt") || (ui.uploading && ui.uploadTarget === "ppt")) {
+    if (pending.has("ppt") || ui.pptExport || (ui.uploading && ui.uploadTarget === "ppt")) {
       notify("请等待当前 PPT 操作完成后再切换项目。");
       return false;
     }
@@ -522,12 +593,44 @@ const workspaceProjects = (() => {
     if (current.switching || current.deleting.has(id) || !canSwitchPpt()) return;
     if (current.current?.project.id === id && !current.current.blocked) return go("ppt");
     current.switching = true;
+    drawPptProjects();
     try {
       if (!await preparePptSwitch(current)) return;
       const {project} = await api(`projects/${encodeURIComponent(id)}`);
       if (canSwitchPpt()) await applyProject(project, current);
     } finally {
       current.switching = false;
+      if (data === current) drawPptProjects();
+    }
+  }
+
+  async function exitPptProject() {
+    const current = syncOwner();
+    if (!state.activeProjectId || current.switching || !canSwitchPpt()) return;
+    current.switching = true;
+    drawPptProjects();
+    try {
+      if (!await preparePptSwitch(current)) return;
+      leaveProject(current);
+      if (ui.route === "ppt") render();
+      else draw();
+    } finally {
+      current.switching = false;
+      if (data === current) drawPptProjects();
+    }
+  }
+
+  async function switchPptProject(select) {
+    const target = select.value;
+    select.value = state.activeProjectId || "";
+    if (target === state.activeProjectId) return;
+    try {
+      if (target) await openProject(target);
+      else await exitPptProject();
+    } finally {
+      if (ui.route === "ppt" && document.activeElement === document.body) {
+        content.querySelector('[data-field="ppt-project-switch"]')?.focus({preventScroll: true});
+      }
     }
   }
 
@@ -590,10 +693,9 @@ const workspaceProjects = (() => {
     }
   }
 
-  async function saveProject(form) {
+  async function saveProject(form, draft) {
     const current = syncOwner();
     const values = Object.fromEntries(new FormData(form));
-    const draft = current.draft;
     if (!draft) return;
     if (draft.project) {
       await alterProject(draft.project, {name: values.name, description: values.description});
@@ -602,18 +704,21 @@ const workspaceProjects = (() => {
     }
     if (current.switching || !canSwitchPpt()) return;
     current.switching = true;
+    drawPptProjects();
     try {
       if (!await preparePptSwitch(current, Boolean(values.copy))) return;
       const body = {name: values.name, description: values.description, workspace: values.copy ? workspaceDraft("ppt") : {}};
       const {project} = await api("projects", "POST", body);
       if (data !== current || account?.id !== current.owner) return;
-      current.projects.unshift(project);
+      current.projects = [project, ...current.projects.filter(item => item.id !== project.id)];
       current.filter = "active";
       current.draft = null;
       if (canSwitchPpt()) await applyProject(project, current);
       notify("PPT 项目已创建。");
+      return true;
     } finally {
       current.switching = false;
+      if (data === current) drawPptProjects();
     }
   }
 
@@ -746,19 +851,8 @@ const workspaceProjects = (() => {
     "p-create": () => { data.draft = {mode: "project"}; draw(); },
     "p-close": () => { data.draft = null; draw(); },
     "p-open": id => openProject(id),
-    "p-exit": async () => {
-      const current = syncOwner();
-      if (current.switching || !canSwitchPpt()) return;
-      current.switching = true;
-      try {
-        if (!await preparePptSwitch(current)) return;
-        leaveProject(current);
-        if (ui.route === "ppt") render();
-        else draw();
-      } finally {
-        current.switching = false;
-      }
-    },
+    "p-create-in-ppt": createFromPpt,
+    "p-exit": exitPptProject,
     "p-assets": async id => {
       const current = syncOwner();
       const project = current.projects.find(item => item.id === id);
@@ -826,32 +920,48 @@ const workspaceProjects = (() => {
     if (field.name === "format") form.querySelector("[data-template-still]").hidden = field.value !== "still";
   });
 
+  async function submit(form, draft = syncOwner().draft, dialog = null) {
+    const control = form.querySelector('button[type="submit"]');
+    if (!control || control.disabled) return;
+    const cancel = dialog?.querySelector("[data-close]");
+    const errorMessage = dialog?.querySelector('[role="alert"]');
+    const submitLabel = control.textContent;
+    control.disabled = true;
+    if (cancel) {
+      cancel.disabled = true;
+      control.textContent = "正在创建…";
+    }
+    if (errorMessage) errorMessage.hidden = true;
+    try {
+      if (form.dataset.project === "template") await saveTemplate(form);
+      else if (form.dataset.project === "assets") await updateRelated("POST", new FormData(form).getAll("assetId"));
+      else if (await saveProject(form, draft) && dialog) {
+        dialog.close();
+        if (ui.route === "ppt") content.querySelector('[data-field="ppt-project-switch"]')?.focus({preventScroll: true});
+      }
+    } catch (error) {
+      if (errorMessage) {
+        errorMessage.textContent = error.message;
+        errorMessage.hidden = false;
+      } else notify(error.message);
+    } finally {
+      control.disabled = false;
+      if (cancel) {
+        cancel.disabled = false;
+        control.textContent = submitLabel;
+      }
+    }
+  }
+
   return {
-    view, templatesView, adminPanel, refresh, sync, restoreIndependentDrafts, posterHistory, switchPoster,
+    view, templatesView, adminPanel, refresh, sync, uploadBelongsTo, restoreIndependentDrafts, posterHistory, switchPoster,
+    pptProjectControls, switchPptProject, pptSwitching: () => syncOwner().switching,
     posterSwitching: () => syncOwner().posterSwitching,
-    label() {
-      const current = syncOwner();
-      return current.current?.project.id === state.activeProjectId ? current.current.project.name :
-        current.projects.find(project => project.id === state.activeProjectId)?.name || "";
-    },
     async handle(action, value) {
       syncOwner();
       try { await actions[action]?.(value); }
       catch (error) { notify(error.message); }
     },
-    async submit(form) {
-      const control = form.querySelector('button[type="submit"]');
-      if (!control || control.disabled) return;
-      control.disabled = true;
-      try {
-        if (form.dataset.project === "template") await saveTemplate(form);
-        else if (form.dataset.project === "assets") await updateRelated("POST", new FormData(form).getAll("assetId"));
-        else await saveProject(form);
-      } catch (error) {
-        notify(error.message);
-      } finally {
-        control.disabled = false;
-      }
-    }
+    submit
   };
 })();

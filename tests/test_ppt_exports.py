@@ -7,12 +7,13 @@ import unittest
 from unittest.mock import Mock, patch
 from zipfile import ZipFile
 
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 from pptx import Presentation
 from pptx.enum.shapes import MSO_SHAPE_TYPE
 
 import commercial_documents as documents
 import commercial_ppt as native
+from commercial_ppt_catalog import PAGE_TYPES
 import commercial_workspace as workspace
 
 
@@ -156,6 +157,110 @@ class NativePowerPointTests(unittest.TestCase):
 
 
 class ExistingPowerPointExportTests(unittest.TestCase):
+    def test_missing_confirmed_title_requires_a_second_reading_and_real_ink(self):
+        image = Image.new("RGB", (640, 360), "white")
+        ImageDraw.Draw(image).text((42, 42), "AGENDA", font=ImageFont.load_default(size=28), fill="black")
+        marked = BytesIO()
+        image.save(marked, "PNG")
+        label = [[{"text": "AGENDA", "x": 20, "y": 20, "w": 64, "h": 24}]]
+        for source, title, expected in [(marked.getvalue(), "AGENDA", ["AGENDA"]),
+                                        (picture(), "AGENDA", []), (marked.getvalue(), "Other", [])]:
+            review = []
+            with self.subTest(title=title, ink=source == marked.getvalue()), \
+                    patch.object(documents, "_run_ocr", side_effect=[[], label]) as read:
+                _, _, boxes = documents._rebuild_editable_slide(source, [], title=title, needs_review=review)
+                self.assertEqual([box[1] for box in boxes], expected)
+                self.assertEqual(bool(review), not bool(expected))
+                self.assertEqual(read.call_count, 2)
+        manual = [{"x": .05, "y": .08, "w": .25, "h": .2, "text": "人工已校对"}]
+        with patch.object(documents, "_run_ocr", side_effect=[[], label]):
+            _, _, boxes = documents._rebuild_editable_slide(marked.getvalue(), manual, title="AGENDA")
+        self.assertEqual([box[1] for box in boxes], ["人工已校对"])
+
+    def test_timeline_probe_needs_agreement_and_does_not_duplicate_existing_labels(self):
+        slide = Image.new("RGB", (640, 360), "white")
+        draw = ImageDraw.Draw(slide)
+        for y in (50, 150, 250):
+            draw.text((42, y), "2020-2021", font=ImageFont.load_default(size=22), fill="black")
+        data = BytesIO()
+        slide.save(data, "PNG")
+        def row(value, y, scale):
+            return [{"text": value, "x": 40 * scale, "y": (y - 2) * scale,
+                     "w": 136 * scale, "h": 32 * scale}]
+        initial = [row("1950一1955", 50, 1), row("2017一2022", 150, 1)]
+        for agree in (True, False):
+            lower = [row("1950一1955", 50, .5), row("2023一至今", 250, .5)]
+            higher = [row("2023一至今" if agree else "2024一至今", 250, .75)]
+            with self.subTest(agree=agree), patch.object(documents, "_run_ocr", side_effect=[initial.copy(), lower, higher]) as read:
+                review = []
+                _, _, boxes = documents._rebuild_editable_slide(data.getvalue(), [], needs_review=review)
+                self.assertEqual([b[1] for b in boxes], ["1950–1955", "2017–2022"] + (["2023–至今"] if agree else []))
+                self.assertEqual(bool(review), not agree)
+                self.assertEqual(read.call_count, 3)
+
+    def test_oversized_ocr_title_fits_its_source_box_after_reopening(self):
+        # Source geometry of an oversized two-character closing title, in a 16:9 frame.
+        words = [[{"text": "谢", "x": 225, "y": 125, "w": 70, "h": 66},
+                  {"text": "谢", "x": 303, "y": 125, "w": 70, "h": 66}]]
+        with patch.object(documents, "_run_ocr", return_value=words):
+            output = documents.export_presentation([{"image": picture()}], auto=True)
+        deck = Presentation(BytesIO(output))
+        shape = next(shape for shape in deck.slides[0].shapes if shape.has_text_frame)
+        self.assertEqual(shape.text, "谢谢")
+        size = shape.text_frame.paragraphs[0].runs[0].font.size.pt
+        self.assertGreater(size, 90)
+        self.assertLessEqual(size, shape.height.pt * 1.05)
+        self.assertEqual(documents._font_size("谢谢", shape.width, shape.height), 72)
+
+    def test_explicit_editable_format_reconstructs_text_without_legacy_flags(self):
+        store = Mock()
+        store.read.return_value = picture()
+        words = [[{"text": "确认标题", "x": 55, "y": 40, "w": 110, "h": 26}]]
+        with patch.object(workspace, "owned_asset", return_value={"id": "asset"}), \
+                patch.object(documents, "_run_ocr", return_value=words):
+            stats = {}
+            result = workspace.export_ppt(None, store, 1, {"format": "editable",
+                "slides": [{"assetId": "asset"}]}, export_metadata=stats)
+        self.assertEqual(stats["mode"], "editable")
+        slide = Presentation(BytesIO(result)).slides[0]
+        self.assertIn("确认标题", [shape.text for shape in slide.shapes if shape.has_text_frame])
+        for mode, flag in (("editable", False), ("image", True)):
+            with self.subTest(mode=mode), self.assertRaisesRegex(workspace.CommercialError, "不一致"):
+                workspace.export_ppt(None, store, 1, {"format": mode, "editable": flag})
+
+    def test_all_layouts_reopen_in_three_export_modes_without_leaking_planning_text(self):
+        self.assertEqual(native.LAYOUTS, PAGE_TYPES)
+        slides = [
+            {"title": "识别文字", "detail": f"已确认的事实 {layout}", "layout": layout, "assetId": "asset",
+             "keyTakeaway": "单页判断", "visualPlan": {"composition": "仅供构图的指令"}}
+            for layout in sorted(PAGE_TYPES)
+        ]
+        asset = picture()
+        store = Mock()
+        store.read.return_value = asset
+        words = [[{"text": "识别文字", "x": 55, "y": 40, "w": 110, "h": 26}]]
+        for mode in ("native", "image", "editable"):
+            with self.subTest(mode=mode), patch.object(workspace, "owned_asset", return_value={"id": "asset"}), \
+                    patch.object(documents, "_run_ocr", return_value=words) as ocr:
+                stats, image_only = {}, []
+                payload = {"format": mode, "slides": slides, "editable": mode == "editable", "auto": mode == "editable"}
+                result = workspace.export_ppt(None, store, 1, payload, export_metadata=stats, image_only_pages=image_only)
+                deck = Presentation(BytesIO(result))
+                self.assertEqual(stats["mode"], mode)
+                self.assertEqual(len(deck.slides), len(slides))
+                self.assertEqual(image_only, [])
+                self.assertEqual(ocr.call_count, len(slides) if mode == "editable" else 0)
+                for page, source in zip(deck.slides, slides):
+                    visible = "".join(shape.text for shape in page.shapes if shape.has_text_frame)
+                    self.assertNotIn("仅供构图的指令", visible)
+                    if mode == "native":
+                        self.assertIn(source["title"], visible)
+                        self.assertIn(source["detail"], visible)
+                    elif mode == "image":
+                        self.assertEqual(page.shapes[0].image.blob, asset)
+                    else:
+                        self.assertIn("识别文字", visible)
+
     def test_original_image_export_ignores_stored_text_regions(self):
         data = picture()
         store = Mock()
@@ -166,6 +271,21 @@ class ExistingPowerPointExportTests(unittest.TestCase):
         deck = Presentation(BytesIO(content))
         self.assertEqual(len(deck.slides[0].shapes), 1)
         self.assertEqual(deck.slides[0].shapes[0].image.blob, data)
+
+    def test_manual_only_client_reports_unmarked_pages_and_rejects_empty_text_layer(self):
+        store, image_only = Mock(), []
+        store.read.return_value = picture()
+        marked = {"assetId": "asset", "textboxes": [{"x": .1, "y": .1, "w": .5, "h": .1, "text": "已校对"}]}
+        unmarked = {"assetId": "asset"}
+        with patch.object(workspace, "owned_asset", return_value={"id": "asset"}):
+            result = workspace.export_ppt(None, store, 1, {"editable": True, "slides": [marked, unmarked]},
+                                          image_only_pages=image_only)
+            with self.assertRaisesRegex(documents.DocumentError, "没有可编辑文字"):
+                workspace.export_ppt(None, store, 1, {"editable": True, "slides": [unmarked]})
+        self.assertEqual(image_only, [2])
+        pages = Presentation(BytesIO(result)).slides
+        self.assertIn("已校对", [s.text for s in pages[0].shapes if s.has_text_frame])
+        self.assertFalse(any(s.has_text_frame for s in pages[1].shapes))
 
     def test_manual_text_still_exports_when_ocr_unavailable_and_flags_review(self):
         regions = [{"x": .1, "y": .1, "w": .5, "h": .1, "text": "已人工确认"}]
@@ -207,6 +327,34 @@ class ExistingPowerPointExportTests(unittest.TestCase):
 
 
 class OutlineValidationTests(unittest.TestCase):
+    def test_preselected_agenda_and_chapters_are_in_outline_and_strip_research_notes(self):
+        slides = [{"title": "分享", "detail": "", "layout": "cover"},
+                  {"title": "从运行闭环走向自己的实现", "detail": "不对应正文的项目", "layout": "agenda"},
+                  {"title": "01｜为什么需要 RAG", "detail": "模型临时写出的子议题", "layout": "section"},
+                  {"title": "现有痛点与收益", "detail": "内部资料过期 [1]\n来源：example.org/paper\n数据来源：ERP 交易数据", "layout": "points"},
+                  {"title": "感谢聆听", "detail": "", "layout": "closing"}]
+        options = {"agenda": True, "sections": True}
+        result = workspace.planned_outline_result(json.dumps(slides), options, include_citations=False)
+        self.assertEqual(result[1:4], [["目录", "", "agenda"], ["为什么需要 RAG", "", "section"],
+                                       ["现有痛点与收益", "内部资料过期\n数据来源：ERP 交易数据", "points"]])
+        self.assertIn("example.org", workspace.planned_outline_result(json.dumps(slides), options, include_citations=True)[3][1])
+        with self.assertRaisesRegex(workspace.CommercialError, "正文页"):
+            workspace.planned_outline_result(json.dumps(slides[:3] + slides[-1:]), options, include_citations=False)
+        unselected = workspace.planned_outline_result(json.dumps([slides[i] for i in (0,1,3,4)]),
+                                                      {"agenda":False,"sections":False}, include_citations=False)
+        self.assertEqual([row[2] for row in unselected], ["cover", "points", "closing"])
+
+    def test_single_page_response_preserves_title_and_body_and_binds_target(self):
+        payload = {"reply": "用一句问题收尾", "slide": {"title": "感谢聆听",
+                   "detail": "如何验证这个答案？", "layout": "closing"}, "page": 11}
+        self.assertEqual(workspace.focused_outline_result(json.dumps(payload), 12), {
+            "reply": "用一句问题收尾", "changes": [{"op": "update", "page": 12,
+            "slide": ["感谢聆听", "如何验证这个答案？", "closing"]}]})
+        self.assertEqual(workspace.focused_outline_result(json.dumps({"reply": "请确认想改哪里", "slide": None}), 12)["changes"], [])
+        for invalid in ([payload], {"reply": "只生成了说明"}, {**payload, "slide": {"title": "缺少正文", "layout": "closing"}}):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(workspace.CommercialError, "单页改稿"):
+                workspace.focused_outline_result(json.dumps(invalid), 12)
+
     def test_plain_or_fenced_json_preserves_confirmed_content(self):
         rows = [{"title": "结论标题", "detail": "正文要点\n数据来源：用户资料"}]
         for reply in (json.dumps(rows, ensure_ascii=False), "```json\n" + json.dumps(rows) + "\n```"):

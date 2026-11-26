@@ -16,30 +16,58 @@
 <link rel="stylesheet" href="/frontend/ppt-templates.css">
 <link rel="stylesheet" href="/frontend/skills.css">
 <link rel="stylesheet" href="/frontend/workbench-progress.css">
+<link rel="stylesheet" href="/frontend/studio-3d.css">
+<link rel="stylesheet" href="/frontend/creative-labs.css">
 <link rel="icon" href="/frontend/brand.png" type="image/png">
 </head>
 <body class="booting">
+<canvas id="wind-sand-canvas" class="wind-sand-canvas" aria-hidden="true"></canvas>
+<button class="skip-nav" type="button" data-action="skip-nav">跳到工作区</button>
+<svg class="studio-symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" focusable="false">
+  <symbol id="i-home" viewBox="0 0 24 24"><path d="m3 10 9-7 9 7v10H3z"/><path d="M9 20v-7h6v7"/></symbol>
+  <symbol id="i-image" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="8" cy="9" r="1.5"/><path d="m4 17 5-5 4 4 3-3 5 5"/></symbol>
+  <symbol id="i-edit" viewBox="0 0 24 24"><path d="m14 6 4 4M4 20l4.8-1.2L20 7.6a2.9 2.9 0 0 0-4.1-4.1L4.8 14.7z"/></symbol>
+  <symbol id="i-poster" viewBox="0 0 24 24"><rect x="5" y="2.8" width="14" height="18.4" rx="2.4"/><path d="M8.5 7h7M8.5 10h4m-4 7 3.5-3 3.5 3"/></symbol>
+  <symbol id="i-ppt" viewBox="0 0 24 24"><path d="M2.5 5h19M4 5v12h16V5m-8 12v4m-4 0 4-3 4 3"/></symbol>
+  <symbol id="i-chat" viewBox="0 0 24 24"><path d="M20.5 11.5a8.5 8.5 0 0 1-8.5 8.5 9 9 0 0 1-3.6-.7l-5 1.2 1.1-4.7A8.5 8.5 0 1 1 20.5 11.5Z"/><path d="M8 10h8m-8 4h5"/></symbol>
+  <symbol id="i-tools" viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="6.5" height="6.5" rx="1.5"/><rect x="14" y="3.5" width="6.5" height="6.5" rx="1.5"/><rect x="3.5" y="14" width="6.5" height="6.5" rx="1.5"/><rect x="14" y="14" width="6.5" height="6.5" rx="1.5"/></symbol>
+  <symbol id="i-scenes" viewBox="0 0 24 24"><rect x="3.5" y="4" width="17" height="16" rx="2"/><path d="M10 4v16m0-9h10"/></symbol>
+  <symbol id="i-projects" viewBox="0 0 24 24"><path d="M3 7V5a1 1 0 0 1 1-1h6l2 3h8a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"/></symbol>
+  <symbol id="i-jobs" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7v5l3 2"/></symbol>
+  <symbol id="i-assets" viewBox="0 0 24 24"><path d="m3 8 9-5 9 5-9 5zM3 12l9 5 9-5M3 16l9 5 9-5"/></symbol>
+  <symbol id="i-credits" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="M3 9h18M7 15h3"/></symbol>
+  <symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 7h8m5 0h3M4 17h3m5 0h8"/><circle cx="14.5" cy="7" r="2.5"/><circle cx="9.5" cy="17" r="2.5"/></symbol>
+  <symbol id="i-mask" viewBox="0 0 24 24"><path stroke-dasharray="3 3" d="M6 3.5h12a2.5 2.5 0 0 1 2.5 2.5v12a2.5 2.5 0 0 1-2.5 2.5H6A2.5 2.5 0 0 1 3.5 18V6A2.5 2.5 0 0 1 6 3.5Z"/><path d="m8 15 1-3 5-5 2 2-5 5z"/></symbol>
+  <symbol id="i-crop" viewBox="0 0 24 24"><path d="M6 3v13a2 2 0 0 0 2 2h13M3 6h13a2 2 0 0 1 2 2v13"/></symbol>
+  <symbol id="i-expand" viewBox="0 0 24 24"><path d="M14 4h6v6M4 14v6h6m9-15-6 6m-8 8 6-6"/></symbol>
+  <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M4 12h15m-6-6 6 6-6 6"/></symbol>
+  <symbol id="i-sparkle" viewBox="0 0 24 24"><path d="M12 3l2.2 6.2L20.5 11.5l-6.3 2.3L12 20l-2.2-6.2-6.3-2.3 6.3-2.3z"/></symbol>
+</svg>
 <aside id="sidebar" class="sidebar" aria-label="工作台导航">
-  <a class="logo" href="/#home"><img class="logo-mark" src="/frontend/brand.png" alt="" width="35" height="35"><span class="logo-name">风沙生图工作台</span></a>
+  <div class="sidebar-brand-row">
+    <a class="logo" href="/#home" title="风沙生图工作台"><img class="logo-mark" src="/frontend/brand.png" alt="" width="35" height="35"><span class="logo-name">风沙生图工作台</span></a>
+    <button type="button" class="sidebar-collapse-btn" id="sidebar-collapse-btn" data-action="toggle-sidebar-collapse" aria-label="折叠或展开侧边栏" aria-expanded="true" title="折叠 / 展开侧边栏"><span aria-hidden="true">‹</span></button>
+  </div>
   <nav class="side-nav" aria-label="主功能">
-    <a href="/#home" data-nav="home"><span class="nav-mark" aria-hidden="true">⌂</span>工作台首页</a>
+    <a href="/#home" data-nav="home" title="工作台首页"><svg class="nav-mark" aria-hidden="true"><use href="#i-home"/></svg><span class="nav-label">工作台首页</span></a>
     <p>创作</p>
-    <a href="/#image" data-nav="image"><span class="nav-mark" aria-hidden="true">▧</span>AI 生图</a>
-    <a href="/#image-edit" data-nav="image-edit"><span class="nav-mark" aria-hidden="true">✎</span>图片编辑</a>
-    <a href="/#poster" data-nav="poster"><span class="nav-mark" aria-hidden="true">▤</span>海报工作台</a>
-    <a href="/#ppt" data-nav="ppt"><span class="nav-mark" aria-hidden="true">▣</span>PPT 工作台</a>
-    <a href="/#chat" data-nav="chat"><span class="nav-mark" aria-hidden="true">◫</span>AI 对话</a>
-    <a href="/#tools" data-nav="tools"><span class="nav-mark" aria-hidden="true">⊞</span>全部工具</a>
-    <a href="/#scenes" data-nav="scenes"><span class="nav-mark" aria-hidden="true">▥</span>模板与案例</a>
+    <a href="/#image" data-nav="image" title="AI 生图"><svg class="nav-mark" aria-hidden="true"><use href="#i-image"/></svg><span class="nav-label">AI 生图</span></a>
+    <a href="/#image-edit" data-nav="image-edit" title="图片编辑"><svg class="nav-mark" aria-hidden="true"><use href="#i-edit"/></svg><span class="nav-label">图片编辑</span></a>
+    <a href="/#poster" data-nav="poster" title="海报工作台"><svg class="nav-mark" aria-hidden="true"><use href="#i-poster"/></svg><span class="nav-label">海报工作台</span></a>
+    <a href="/#ppt" data-nav="ppt" title="PPT 工作台"><svg class="nav-mark" aria-hidden="true"><use href="#i-ppt"/></svg><span class="nav-label">PPT 工作台</span></a>
+    <a href="/#labs" data-nav="labs" title="创意玩法"><svg class="nav-mark" aria-hidden="true"><use href="#i-sparkle"/></svg><span class="nav-label">创意玩法</span></a>
+    <a href="/#chat" data-nav="chat" title="AI 对话"><svg class="nav-mark" aria-hidden="true"><use href="#i-chat"/></svg><span class="nav-label">AI 对话</span></a>
+    <a href="/#tools" data-nav="tools" title="全部工具"><svg class="nav-mark" aria-hidden="true"><use href="#i-tools"/></svg><span class="nav-label">全部工具</span></a>
+    <a href="/#scenes" data-nav="scenes" title="模板与案例"><svg class="nav-mark" aria-hidden="true"><use href="#i-scenes"/></svg><span class="nav-label">模板与案例</span></a>
     <p class="personal-nav-heading">个人空间</p>
-    <a href="/#projects" data-nav="projects"><span class="nav-mark" aria-hidden="true">▱</span>PPT 项目</a>
-    <a href="/#jobs" data-nav="jobs"><span class="nav-mark" aria-hidden="true">◷</span>生成任务</a>
-    <a href="/#assets" data-nav="assets"><span class="nav-mark" aria-hidden="true">▦</span>我的素材</a>
-    <a href="/#credits" data-nav="credits"><span class="nav-mark" aria-hidden="true">◎</span>积分与明细</a>
+    <a href="/#projects" data-nav="projects" title="PPT 项目"><svg class="nav-mark" aria-hidden="true"><use href="#i-projects"/></svg><span class="nav-label">PPT 项目</span></a>
+    <a href="/#jobs" data-nav="jobs" title="生成任务"><svg class="nav-mark" aria-hidden="true"><use href="#i-jobs"/></svg><span class="nav-label">生成任务</span></a>
+    <a href="/#assets" data-nav="assets" title="我的素材"><svg class="nav-mark" aria-hidden="true"><use href="#i-assets"/></svg><span class="nav-label">我的素材</span></a>
+    <a href="/#credits" data-nav="credits" title="积分与明细"><svg class="nav-mark" aria-hidden="true"><use href="#i-credits"/></svg><span class="nav-label">积分与明细</span></a>
   </nav>
   <div class="sidebar-footer">
-    <a href="/admin" data-nav="admin" id="admin-nav" hidden><span class="nav-mark" aria-hidden="true">⚙</span>后台设置</a>
-    <button type="button" class="sidebar-account" data-action="account-entry" aria-haspopup="dialog" aria-controls="auth-dialog"><span id="sidebar-avatar" class="avatar" aria-hidden="true">访</span><span class="sidebar-account-copy"><b id="sidebar-name">访客体验</b><small id="sidebar-role">登录后保存作品</small></span><span class="sidebar-account-icon" aria-hidden="true">⌃</span></button>
+    <a href="/admin" data-nav="admin" id="admin-nav" title="后台设置" hidden><svg class="nav-mark" aria-hidden="true"><use href="#i-settings"/></svg><span class="nav-label">后台设置</span></a>
+    <button type="button" class="sidebar-account" data-action="account-entry" aria-haspopup="dialog" aria-controls="auth-dialog" title="账户与登录"><span id="sidebar-avatar" class="avatar" aria-hidden="true">访</span><span class="sidebar-account-copy"><b id="sidebar-name">访客体验</b><small id="sidebar-role">登录后保存作品</small></span><span class="sidebar-account-icon" aria-hidden="true">⌃</span></button>
     <div id="account-menu" class="account-menu" popover aria-label="账户菜单">
       <header class="account-menu-identity"><span class="avatar" data-account-avatar aria-hidden="true"></span><div><strong id="account-menu-name"></strong><small id="account-menu-login" class="meta"></small></div></header>
       <a class="account-menu-balance" href="/#credits" data-action="account-credit-details"><span>可用积分</span><strong class="num" id="account-menu-balance"></strong><span aria-hidden="true">›</span></a>
@@ -51,15 +79,24 @@
     </div>
   </div>
 </aside>
+<button type="button" class="menu-scrim" data-action="close-sidebar" aria-label="关闭功能菜单" tabindex="-1" hidden></button>
 <div class="workspace">
   <header class="topnav" data-od-id="topnav">
     <div class="container row-between topnav-inner">
       <div class="row"><button type="button" class="btn btn-ghost menu-button" data-action="toggle-sidebar" aria-expanded="false" aria-controls="sidebar">功能菜单</button><span id="page-label" class="header-location">工作台首页</span></div>
-      <div class="row"><a href="/#credits" class="pill">可用积分 <span id="balance" class="num">0.00</span></a><button type="button" class="btn btn-secondary" id="guest-login" data-action="open-auth" aria-haspopup="dialog">登录 / 注册</button></div>
+      <div class="row topnav-right">
+        <button type="button" class="btn btn-ghost topnav-cmd-btn" data-action="open-command-palette" title="快捷命令面板 (Ctrl+K)"><span>快捷跳转</span><kbd>Ctrl K</kbd></button>
+        <div class="tasks-live-wrap">
+          <button type="button" id="global-tasks-pill" class="tasks-live-pill" aria-expanded="false" aria-controls="global-tasks-popover" hidden><span class="tasks-live-dot" aria-hidden="true"></span><span id="global-tasks-label">后台任务</span><span class="tasks-live-bar"><i id="global-tasks-bar"></i></span></button>
+          <div id="global-tasks-popover" class="tasks-live-popover" hidden aria-label="活跃后台任务"></div>
+        </div>
+        <a href="/#credits" class="pill">可用积分 <span id="balance" class="num">0.00</span></a>
+        <button type="button" class="btn btn-secondary" id="guest-login" data-action="open-auth" aria-haspopup="dialog">登录 / 注册</button>
+      </div>
     </div>
   </header>
-  <div id="workspace-save-notice" class="workspace-save-notice" role="status" hidden><span></span><button type="button" class="btn btn-secondary" data-action="retry-workspace-save">重试保存</button></div>
-  <main id="content" class="container" aria-busy="true"><div class="auth-loading"><img class="logo-mark" src="/frontend/brand.png" alt="" width="35" height="35"><p>正在打开风沙生图工作台…</p></div></main>
+  <div id="workspace-save-notice" class="workspace-save-notice" role="status" hidden><span></span><button type="button" class="btn btn-secondary" data-action="download-workspace-draft" hidden>下载本页草稿</button><a class="btn btn-secondary" href="#projects" hidden>前往 PPT 项目</a><button type="button" class="btn btn-secondary" data-action="retry-workspace-save">重试保存</button></div>
+  <main id="content" class="container" tabindex="-1" aria-busy="true"><div class="auth-loading"><img class="logo-mark" src="/frontend/brand.png" alt="" width="35" height="35"><p>正在打开风沙生图工作台…</p></div></main>
   <footer class="pagefoot" data-od-id="footer">
     <div class="container row-between"><span>风沙生图工作台</span></div>
   </footer>
@@ -74,6 +111,7 @@
     <h2 id="modal-title"></h2>
     <p id="modal-text"></p>
     <p id="modal-note" class="meta"></p>
+    <div id="modal-options" hidden></div>
   </div>
   <div class="row">
     <button type="button" class="btn btn-secondary" data-action="close-modal">取消</button>
@@ -84,6 +122,7 @@
   <header class="media-header">
     <div class="media-heading"><h2 id="media-title">查看图片</h2><p id="media-dimensions"></p></div>
     <div class="media-actions">
+      <button type="button" data-media-action="mockup">3D 样机预览</button>
       <button type="button" data-media-action="edit">送去图片编辑</button>
       <button type="button" data-media-action="download">下载图片</button>
       <button type="button" data-media-action="close" aria-label="关闭图片查看器" autofocus>×</button>
@@ -103,6 +142,9 @@
     </div>
   </footer>
 </dialog>
+<dialog id="mockup-3d-dialog" class="mockup-3d-dialog" aria-labelledby="mockup-3d-title"></dialog>
+<dialog id="ppt-present-dialog" class="ppt-present-dialog" aria-label="全屏幻灯片放映"></dialog>
+<dialog id="command-palette-dialog" class="command-palette-dialog" aria-labelledby="cmd-title"></dialog>
 <div id="media-menu" role="menu" aria-label="图片操作" hidden>
   <button type="button" role="menuitem" data-media-menu="open">查看大图</button>
   <button type="button" role="menuitem" data-media-menu="edit">送去图片编辑</button>
@@ -136,6 +178,9 @@
 <script src="/frontend/projects.js" defer></script>
 <script src="/frontend/image-regions.js" defer></script>
 <script src="/frontend/animation.js" defer data-optional></script>
+<script src="/frontend/mockup-3d-engine.js" defer></script>
+<script src="/frontend/studio-3d.js" defer></script>
+<script src="/frontend/creative-labs.js" defer></script>
 <script src="/frontend/app.js" defer></script>
 </body>
 </html>

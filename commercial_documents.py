@@ -21,7 +21,7 @@ from zipfile import BadZipFile, ZipFile
 from docx import Document
 from docx.table import Table
 from openpyxl import load_workbook
-from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps, ImageStat
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont, ImageOps, ImageStat
 from pptx import Presentation
 from pptx.dml.color import RGBColor
 from pptx.enum.text import MSO_ANCHOR, MSO_AUTO_SIZE
@@ -51,6 +51,7 @@ INVALID_XML = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]"
 HAN_SPACE = re.compile(r"(?<=[\u3400-\u9fff])[ \t]+(?=[\u3400-\u9fff])")
 PPT_CJK_SPACE = re.compile(r"(?<=[\u3400-\u9fff，。？！；：、（）《》]) +(?=[\u3400-\u9fff，。？！；：、（）《》])")
 FONT_NAME = "Microsoft YaHei"
+SERIF_NAME = "SimSun"
 EXTRACTION_LIMIT = "提取范围"
 
 
@@ -306,17 +307,27 @@ def _fitted_dimensions(width, height):
     return (SLIDE_WIDTH - fitted_width) // 2, (SLIDE_HEIGHT - fitted_height) // 2, fitted_width, fitted_height
 
 
-def _font_size(text, box_width, box_height, *, detected=False):
+def _font_size(text, box_width, box_height, *, detected=False, bold=False, font_name=FONT_NAME):
     # OCR boxes closely fit glyphs. Manually marked regions need room for wrapping.
     lines = text.splitlines()
     max_line = max(sum(1.05 if east_asian_width(char) in {"W", "F"} else .61 for char in line) for line in lines)
     width_points = box_width / 12700
     height_points = box_height / 12700
     height_limit = height_points * 1.05 if detected else height_points / (1.3 * len(lines))
-    return max(1, min(72, width_points / max(max_line, 1), height_limit))
+    fitted = min(width_points / max(max_line, 1), height_limit)
+    if detected and fitted > 72:
+        # Large OCR headings can legitimately exceed the manual editor's 72 pt cap.
+        # Account for the paragraph-end advance in PowerPoint's measured line width.
+        fonts = _editable_fonts()
+        font = _serif_title_font() if font_name == SERIF_NAME else (fonts[int(bold)] if fonts else None)
+        if font:
+            advance = max(font.getlength(line + " ") for line in lines) / font.size
+            fitted = max(72, min(width_points / max(advance, 1), height_limit))
+        return fitted
+    return max(1, min(72, fitted))
 
 
-def _add_editable_text(slide, fitted, region, text, color, *, detected=False, bold=False):
+def _add_editable_text(slide, fitted, region, text, color, *, detected=False, bold=False, font_name=FONT_NAME):
     image_left, image_top, image_width, image_height = fitted
     x, y, width, height = region
     box_width, box_height = round(width * image_width), round(height * image_height)
@@ -330,17 +341,17 @@ def _add_editable_text(slide, fitted, region, text, color, *, detected=False, bo
     frame.word_wrap = not detected
     frame.auto_size = MSO_AUTO_SIZE.NONE
     frame.text = text
-    font_size = Pt(_font_size(text, box_width, box_height, detected=detected))
+    font_size = Pt(_font_size(text, box_width, box_height, detected=detected, bold=bold, font_name=font_name))
     for paragraph in frame.paragraphs:
         paragraph.space_before = paragraph.space_after = Pt(0)
         for run in paragraph.runs:
-            run.font.name = FONT_NAME
+            run.font.name = font_name
             run.font.size = font_size
             run.font.color.rgb = color
             if bold:
                 run.font.bold = True
             east_asian = OxmlElement("a:ea")
-            east_asian.set("typeface", FONT_NAME)
+            east_asian.set("typeface", font_name)
             run._r.get_or_add_rPr().append(east_asian)
 
 
@@ -520,7 +531,7 @@ def _foreground_color(source, patch):
 
 
 @lru_cache(maxsize=1)
-def _weight_reference_fonts():
+def _editable_fonts():
     directory = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"
     try:
         return tuple(ImageFont.truetype(str(directory / name), 64) for name in ("msyh.ttc", "msyhbd.ttc"))
@@ -537,7 +548,7 @@ def _glyph_ink(font, token):
 
 
 def _estimated_weight(token, delta, contrast):
-    fonts = _weight_reference_fonts()
+    fonts = _editable_fonts()
     if not fonts or contrast < 50 or not re.fullmatch(r"[\u3400-\u9fff]|[A-Z]{2,5}", token):
         return None
     references = []
@@ -577,6 +588,57 @@ def _normalize_glyph(mask):
     if bounds:
         return mask.crop(bounds).resize((36, 36), Image.Resampling.BOX).point([0] * 128 + [255] * 128)
     return None
+
+
+@lru_cache(maxsize=1)
+def _serif_title_font():
+    try:
+        return ImageFont.truetype(str(Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts" / "simsun.ttc"), 96)
+    except OSError:
+        return None
+
+
+@lru_cache(maxsize=128)
+def _title_glyph_templates(token):
+    serif, sans = _serif_title_font(), _editable_fonts()
+    if serif is None or not sans:
+        return ()
+    families = []
+    for font in (serif, *sans):
+        glyph = _glyph_ink(font.font_variant(size=96), token)
+        if glyph is None:
+            return ()
+        glyph = glyph.point([0] * 107 + [255] * 149)
+        # Synthetic bold varies by renderer. Compare both families over the same stroke widths.
+        masks = [glyph, *(glyph.filter(ImageFilter.MaxFilter(width)) for width in (3, 5, 7))]
+        families.append(tuple(_normalize_glyph(mask) for mask in masks))
+    return families
+
+
+def _large_title_typeface(source, words, bold):
+    eligible = [(token, bounds) for token, bounds in words if re.fullmatch(r"[\u3400-\u9fff]", token)]
+    if (len(eligible) < 2 or len(eligible) * 2 < len(words)
+            or median(box[3] - box[1] for _, box in eligible) < max(36, .085 * source.height)):
+        return FONT_NAME, bold
+    matches = []
+    for token, bounds in eligible[:12]:
+        templates = _title_glyph_templates(token)
+        if not templates:
+            return FONT_NAME, bold
+        ink = _word_ink(source, bounds)
+        mask = _normalize_glyph(ink) if ink is not None else None
+        if mask is None:
+            continue
+        count = mask.histogram()[255]
+        scores = [[2 * ImageChops.darker(mask, ref).histogram()[255] / (count + ref.histogram()[255])
+                   for ref in variants] for variants in templates]
+        song = max(scores[0])
+        matches.append((song, song - max(max(scores[1]), max(scores[2])), song - scores[0][0]))
+    if len(matches) >= 2:
+        overlap, margin, thickness = zip(*matches)
+        if median(overlap) >= .79 and median(margin) >= .04 and sum(m > .025 for m in margin) >= .65 * len(matches):
+            return SERIF_NAME, median(thickness) >= .05
+    return FONT_NAME, bold
 
 
 @lru_cache(maxsize=1)
@@ -755,7 +817,97 @@ def _recover_short_labels(normalized, runs, directory):
     return recovered
 
 
-def _rebuild_editable_slide(data, manual, *, needs_review=None):
+def _text_key(value):
+    return re.sub(r"[\W_]", "", value.casefold()) if isinstance(value, str) else ""
+
+
+def _year_range(value):
+    match = re.fullmatch(r"((?:18|19|20)\d{2})[-–—－一]((?:18|19|20)\d{2}|至今)", re.sub(r"\s+", "", value))
+    return "–".join(match.groups()) if match else ""
+
+
+def _line_bounds(line):
+    return (min(w["x"] for w in line), min(w["y"] for w in line),
+            max(w["x"] + w["w"] for w in line), max(w["y"] + w["h"] for w in line))
+
+
+def _same_line_area(first, second):
+    overlap = max(0, min(first[2], second[2]) - max(first[0], second[0])) * max(
+        0, min(first[3], second[3]) - max(first[1], second[1]))
+    return overlap >= .7 * max((right - left) * (bottom - top) for left, top, right, bottom in (first, second))
+
+
+def _supplement_ocr_lines(paths, layouts, titles):
+    """Restore a missing confirmed title or verified timeline labels in one secondary batch."""
+    pending, scans, uncertain = [], [], set()
+    for index, (path, lines, title) in enumerate(zip(paths, layouts, titles)):
+        line_text = ["".join(w["text"] for w in row) for row in lines]
+        title_key = _text_key(title)
+        missing = title_key and title_key not in _text_key("".join(line_text))
+        timeline = len({label for text in line_text if (label := _year_range(text))}) >= 2
+        if not (missing or timeline):
+            continue
+        start = len(scans)
+        with Image.open(path) as image:
+            for scale in ((.5, .75) if timeline else (.5,)):
+                size = tuple(max(1, round(length * scale)) for length in image.size)
+                probe = path.with_name(f"{path.stem}-probe-{len(scans)}.png")
+                image.resize(size, Image.Resampling.LANCZOS).save(probe)
+                scans.append((probe, image.width / size[0], image.height / size[1]))
+        pending.append((index, title_key if missing else "", timeline, start, len(scans)))
+    if not scans:
+        return uncertain
+    try:
+        if _run_ocr is _default_run_ocr:
+            readings = _run_ocr_batch([path for path, _, _ in scans], layout=True)
+        else:
+            readings = [_run_ocr(path, layout=True) for path, _, _ in scans]
+    except (DocumentError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return {index for index, *_ in pending}
+
+    for index, title_key, timeline, start, stop in pending:
+        candidates = []
+        for pos in range(start, stop):
+            _, sx, sy = scans[pos]
+            found = []
+            for row in readings[pos]:
+                text = "".join(w["text"] for w in row)
+                is_title = bool(title_key and _text_key(text) == title_key)
+                label = _year_range(text) if timeline else ""
+                if not (is_title or label):
+                    continue
+                mapped = [dict(w, x=w["x"] * sx, y=w["y"] * sy, w=w["w"] * sx, h=w["h"] * sy) for w in row]
+                found.append((mapped, _line_bounds(mapped), is_title, label))
+            candidates.append(found)
+        occupied = [_line_bounds([w]) for row in layouts[index] for w in row]
+        known_ranges = {_year_range("".join(w["text"] for w in row)) for row in layouts[index]}
+        with Image.open(paths[index]) as image:
+            source = image.convert("RGBA")
+        for row, bounds, is_title, label in (entry for group in candidates for entry in group):
+            if any(_overlaps(bounds, other) for other in occupied):
+                if label and label not in known_ranges:
+                    uncertain.add(index)
+                continue
+            if not is_title and not all(any(other_label == label and _same_line_area(bounds, other_bounds)
+                                            for _, other_bounds, _, other_label in group) for group in candidates):
+                uncertain.add(index)
+                continue
+            # A matching transcript alone is insufficient to erase or recreate text.
+            # Every added token needs visible ink on a recoverable local background.
+            for word in row:
+                x, y, right, bottom = _line_bounds([word])
+                ink = _word_ink(source, (math.floor(x), math.floor(y), math.ceil(right), math.ceil(bottom)))
+                if ink is None or not ink.getbbox():
+                    uncertain.add(index)
+                    break
+            else:
+                layouts[index].append(row)
+                occupied.append(bounds)
+                known_ranges.add(label)
+    return uncertain
+
+
+def _rebuild_editable_slide(data, manual, *, title="", needs_review=None, prefetched_lines=None):
     image, _ = _open_image(data)
     source = image.convert("RGBA")
     normalized = Image.new("RGB", source.size, "white")
@@ -764,9 +916,14 @@ def _rebuild_editable_slide(data, manual, *, needs_review=None):
     ocr_image.thumbnail((2400, 2400), Image.Resampling.LANCZOS)
     try:
         with tempfile.TemporaryDirectory(prefix="fengsha-ppt-ocr-") as directory:
-            path = Path(directory) / "page.png"
-            ocr_image.save(path)
-            lines = _run_ocr(path, layout=True)
+            if prefetched_lines is not None:
+                lines = prefetched_lines
+            else:
+                path = Path(directory) / "page.png"
+                ocr_image.save(path)
+                lines = _run_ocr(path, layout=True)
+                if _supplement_ocr_lines([path], [lines], [title]) and needs_review is not None:
+                    needs_review.append(True)
             runs = list(_ocr_word_runs(lines, ocr_image.size, source.size, source=source, needs_review=needs_review))
             try:
                 runs.extend(_recover_short_labels(normalized, runs, directory))
@@ -796,7 +953,7 @@ def _rebuild_editable_slide(data, manual, *, needs_review=None):
                       (right - left) / source.width, (bottom - top) / source.height)
             patch = _safe_replacement(source, bounds)
             output.paste(patch if patch is not None else cleared.crop(bounds), bounds)
-            overlays.append((region, text, color, False, False))
+            overlays.append((region, text, color, False, False, FONT_NAME))
     width, height = source.size
     graphic_bounds = [run[0][1] for graphic, run in runs if graphic]
     caption_bounds = [words[0][1] for graphic, words in runs if not graphic
@@ -857,23 +1014,56 @@ def _rebuild_editable_slide(data, manual, *, needs_review=None):
                         if weight is not None:
                             weights.append(weight)
                 text = PPT_CJK_SPACE.sub("", " ".join(text for text, _ in words))
+                text = _year_range(text) or text
                 color = tuple(round(median(channel)) for channel in zip(*colors))
                 card_label = re.fullmatch(r"[A-Z][A-Z0-9]{1,4}", text) and any(
                     abs(l - left) <= .4 * (bottom - top) and 0 <= t - bottom <= .85 * (bottom - top)
                     for l, t, _, _ in caption_bounds
                 )
                 bold = bool(card_label or weights and median(weights) >= .55)
-                overlays.append((region, text, RGBColor(*color), True, bold))
+                font_name, bold = _large_title_typeface(source, words, bold)
+                overlays.append((region, text, RGBColor(*color), True, bold, font_name))
+    title_key = _text_key(title)
+    if needs_review is not None and title_key and title_key not in _text_key("".join(item[1] for item in overlays)):
+        needs_review.append(True)
     return _png(output), source.size, overlays
 
 
-def export_presentation(slides, *, auto=False, image_only_pages=None, review_pages=None):
+def _prefetch_ocr_layouts(slides):
+    """Run one batched OCR pass for multi-slide auto exports to avoid per-slide process startup."""
+    auto_items = [(index, item.get("image")) for index, item in enumerate(slides, 1)
+                  if isinstance(item, dict) and item.get("preserveImage") is not True]
+    if len(auto_items) <= 1:
+        return {}
+    try:
+        with tempfile.TemporaryDirectory(prefix="fengsha-ppt-batch-ocr-") as directory:
+            paths = []
+            valid_indices = []
+            for index, data in auto_items:
+                image, _ = _open_image(data)
+                source = image.convert("RGBA")
+                normalized = Image.new("RGB", source.size, "white")
+                normalized.paste(source, mask=source.getchannel("A"))
+                normalized.thumbnail((2400, 2400), Image.Resampling.LANCZOS)
+                path = Path(directory) / f"slide-{index}.png"
+                normalized.save(path)
+                paths.append(path)
+                valid_indices.append(index)
+            results = _run_ocr_batch(paths, layout=True)
+            uncertain = _supplement_ocr_lines(paths, results, [slides[index - 1].get("title") for index in valid_indices])
+            return {index: (lines, pos in uncertain) for pos, (index, lines) in enumerate(zip(valid_indices, results))}
+    except Exception:
+        return {}
+
+
+def export_presentation(slides, *, auto=False, image_only_pages=None, review_pages=None, fallback_to_image=False):
     """Export original slides or reconstruct visible native text over a cleaned background."""
     if not isinstance(slides, list) or not 0 < len(slides) <= MAX_EXPORT_SLIDES:
         raise DocumentError(f"请选择 1 至 {MAX_EXPORT_SLIDES} 页导出。")
     deck = Presentation()
     deck.slide_width, deck.slide_height = SLIDE_WIDTH, SLIDE_HEIGHT
     missed, reconstructed = False, False
+    prefetched = _prefetch_ocr_layouts(slides) if auto and _run_ocr is _default_run_ocr else {}
     for index, item in enumerate(slides, 1):
         if not isinstance(item, dict):
             raise DocumentError("幻灯片数据无效。")
@@ -883,8 +1073,11 @@ def export_presentation(slides, *, auto=False, image_only_pages=None, review_pag
             raise DocumentError("文字选区格式无效。")
         try:
             if auto and not preserve_image:
-                needs_review = []
-                image, (width, height), overlays = _rebuild_editable_slide(item.get("image"), boxes, needs_review=needs_review)
+                lines, uncertain = prefetched.get(index, (None, False))
+                needs_review = [True] if uncertain else []
+                image, (width, height), overlays = _rebuild_editable_slide(
+                    item.get("image"), boxes, title=item.get("title"), needs_review=needs_review,
+                    prefetched_lines=lines)
                 if needs_review and overlays and review_pages is not None:
                     review_pages.append(index)
                 if not overlays:
@@ -892,11 +1085,17 @@ def export_presentation(slides, *, auto=False, image_only_pages=None, review_pag
                     image, (width, height), _ = _prepare_slide(item.get("image"), [])
             else:
                 image, (width, height), manual = _prepare_slide(item.get("image"), boxes)
-                overlays = [(*box, False, False) for box in manual]
+                overlays = [(*box, False, False, FONT_NAME) for box in manual]
         except DocumentError as error:
-            if auto:
+            if auto and fallback_to_image:
+                image, (width, height), manual = _prepare_slide(item.get("image"), boxes)
+                overlays = [(*box, False, False, FONT_NAME) for box in manual]
+                if not overlays:
+                    missed = True
+            elif auto:
                 raise DocumentError(f"第 {index} 页转换失败。{error}") from error
-            raise
+            else:
+                raise
         slide = deck.slides.add_slide(deck.slide_layouts[6])
         fitted = _fitted_dimensions(width, height)
         if auto and overlays:
@@ -910,9 +1109,9 @@ def export_presentation(slides, *, auto=False, image_only_pages=None, review_pag
                 picture._element.nvPicPr.cNvPr.set("descr", _clean_text(title)[:180])
             if auto and image_only_pages is not None:
                 image_only_pages.append(index)
-        for region, text, color, detected, bold in overlays:
-            _add_editable_text(slide, fitted, region, text, color, detected=detected, bold=bold)
-    if missed and not reconstructed:
+        for region, text, color, detected, bold, font_name in overlays:
+            _add_editable_text(slide, fitted, region, text, color, detected=detected, bold=bold, font_name=font_name)
+    if missed and not reconstructed and not fallback_to_image:
         raise DocumentError("未找到可自动转换的文字。请先补充或校对文字，再导出可编辑版。")
     output = BytesIO()
     deck.save(output)
@@ -1046,6 +1245,19 @@ def _run_ocr_batch(paths, *, layout=True):
 
 def _run_ocr(path, *, layout=False):
     return _run_ocr_batch([path], layout=layout)[0]
+
+
+_default_run_ocr = _run_ocr
+
+
+@lru_cache(maxsize=1)
+def ocr_available():
+    tesseract = shutil.which("tesseract")
+    if tesseract and _tesseract_languages(tesseract):
+        return True
+    if os.name == "nt" and shutil.which("powershell.exe"):
+        return True
+    return False
 
 
 def recognize_image_text(data, region=None):

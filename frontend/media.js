@@ -343,6 +343,18 @@
     if (action === "close") viewer.close();
     if (action === "download") download(viewing.descriptor).catch(report);
     if (action === "edit") edit(viewing.descriptor).catch(report);
+    if (action === "mockup" && viewing) {
+      const descriptor = viewing.descriptor;
+      const blobPromise = viewing.blob;
+      viewer.close();
+      if (descriptor?.url) {
+        window.Studio3D?.openMockup?.({url: descriptor.url, title: descriptor.name || "作品预览"});
+      } else if (blobPromise) {
+        Promise.resolve(blobPromise).then(blob => {
+          window.Studio3D?.openMockup?.({blob, title: descriptor?.name || "作品预览"});
+        }).catch(report);
+      }
+    }
     if (action === "fit") fit(true);
     if (action === "out") zoom(1 / 1.25);
     if (action === "in") zoom(1.25);

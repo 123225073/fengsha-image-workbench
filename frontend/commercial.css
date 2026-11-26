@@ -50,6 +50,17 @@
   margin-bottom: 8px;
 }
 
+.conversation-memory-notice {
+  padding: 6px 10px;
+  border-inline-start: 2px solid var(--accent);
+  border-radius: 4px;
+  background: var(--accent-soft);
+  color: var(--fg);
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
 .commercial-notice:empty,
 [data-discovery]:empty {
   display: none;

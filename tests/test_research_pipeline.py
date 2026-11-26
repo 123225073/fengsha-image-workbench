@@ -7,6 +7,9 @@ import commercial_research as research
 import commercial_web_search as web
 from test_research_context import BRIEF, LINKS, FOLLOWUP
 
+CODEX_BRIEF = '我想了解Codex这种Agent工具的所有技术，包括工具调用，Skills、MCP、记忆功能，务必让那些想自己开发Agent的人知道怎么开发。'
+CODEX_FOLLOWUP = '因为Codex这个Agent工具是挺不错的，所以我必须要你讲解这个Codex Agent的原理和逻辑，而不是要通用的，我记得Codex也已经开源了的，你先联网搜索确认一下。'
+
 
 class PipelineTests(unittest.TestCase):
     def plan(self):
@@ -20,6 +23,38 @@ class PipelineTests(unittest.TestCase):
         plan = research.build_plan('小米 SU7 Ultra 官方参数', '主要给老板讲，技术细节可以少一点')
         self.assertIn('SU7', plan['query'])
         self.assertNotIn('老板', plan['query'])
+
+    def test_codex_replay_uses_current_intent_and_discards_old_sources(self):
+        plan = research.build_plan(CODEX_BRIEF, CODEX_FOLLOWUP, ['技术细节要讲清楚'])
+        self.assertIn('Codex', plan['query'])
+        self.assertIn('开源', plan['query'])
+        self.assertNotIn('技术细节要讲清楚', plan['query'])
+        self.assertEqual(plan['urls'], list(research.CODEX_IMPLEMENTATION_SOURCES))
+        refined = research._parse_plan('{"search":true,"queries":["OpenAI Codex CLI agent loop"]}', plan)
+        self.assertIn('OpenAI Codex CLI agent loop', refined['queries'])
+        official = {'title': 'Unrolling the Codex agent loop', 'url': 'https://openai.com/index/unrolling-the-codex-agent-loop/', 'snippet': 'Codex CLI execution architecture'}
+        wrong = [{'title': '【技术分析】技术细节揭秘', 'url': 'https://www.55188.com/stock', 'snippet': '技术细节'},
+                 {'title': 'Codex Alimentarius food safety', 'url': 'https://example.com/food', 'snippet': 'Food standards'}]
+        with patch.object(web, '_search_results', return_value=[*wrong, official]), \
+             patch.object(research, 'read_source', side_effect=lambda source, query: [{**source, 'pageExcerpt': 'Codex CLI agent loop', 'readStatus': 'read'}]):
+            result = research.execute(refined)
+        self.assertEqual([source['url'] for source in result['sources']], list(research.CODEX_IMPLEMENTATION_SOURCES))
+
+    def test_followup_asks_about_new_fact_without_repeating_product(self):
+        plan = research.build_plan(CODEX_BRIEF, '这次讲讲它怎么调用工具', [CODEX_FOLLOWUP])
+        self.assertIn('Codex', plan['query'])
+        self.assertIn('调用工具', plan['query'])
+
+    def test_model_can_skip_or_choose_research_for_an_ambiguous_request(self):
+        for raw, searches in [('{"search":false}', False), ('not json', False),
+                              ('{"search":true,"queries":["stock news"]}', False),
+                              ('{"search":true,"queries":["Codex CLI architecture"]}', True)]:
+            with self.subTest(raw=raw), patch.object(provider, 'chat', return_value=raw), \
+                 patch.object(research, 'execute', return_value={'status': 'ok'}) as execute:
+                task = research.Research(CODEX_BRIEF, '具体展开这一点', automatic=True)
+                task.prepare({}, {})
+                task()
+                self.assertEqual(execute.called, searches)
 
     def test_model_planner_cannot_drop_subject_or_change_version(self):
         plan = self.plan()

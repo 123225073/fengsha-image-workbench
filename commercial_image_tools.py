@@ -198,8 +198,7 @@ def quote(db, owner, name, arguments, *, store=None):
     image_ids = ([source_id] if needs_source else []) + references
     if any(not isinstance(asset, str) or not ASSET_ID.fullmatch(asset) for asset in image_ids) or len(set(image_ids)) != len(image_ids):
         raise workspace.CommercialError(400, "原图或参考图无效，请选择不同的图片素材。")
-    for asset in image_ids:
-        workspace.owned_asset(db, owner, asset, image_only=True)
+    workspace.validate_input_images(db, owner, image_ids, check_total=name == "generate_from_reference")
     if needs_source:
         normalized["sourceId"] = source_id
     if references:

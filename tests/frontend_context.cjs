@@ -56,3 +56,42 @@ posterSandbox.switchPosterChat(0);
 assert.equal(posterSandbox.state.poster.advisorSessionId, 'original-session');
 assert.equal(posterSandbox.state.poster.discussion[0].question, '已确认内容');
 console.log('PASS: poster new/restored sessions retain separate memory IDs');
+
+async function verifyMemoryNotices() {
+  const nodes = new Map(['chat', 'poster', 'ppt'].map(scope => [scope, {hidden: true, textContent: ''}]));
+  const box = vm.createContext({
+    account: {id: 1}, memoryNotices: new Map(), escape: render.escape, TextDecoder, Response,
+    document: {querySelector: selector => nodes.get(selector.match(/"([^"]+)"/)[1])}
+  });
+  vm.runInContext(functionSource('frontend/commercial.js', 'memoryNotice', 'revealText'), box);
+  vm.runInContext('async ' + functionSource('frontend/commercial.js', 'parseStream', 'sendChat').trim().replace(/async$/, ''), box);
+  for (const scope of nodes.keys()) {
+    const target = nodes.get(scope);
+    const session = scope === 'ppt' ? {} : 'first-session';
+    const events = ['compacting', 'updated', 'reused'].map(state => ({type: 'memory', state, coveredFragments: 3}));
+    const response = new Response([...events, {type:'done'}].map(event => 'data: ' + JSON.stringify(event)).join('\n'));
+    const states = [];
+    await box.parseStream(response, event => {
+      if (event.type !== 'memory') return;
+      box.updateMemoryNotice(scope, session, event);
+      assert.equal(target.hidden, false);
+      states.push(target.textContent);
+    });
+    assert.match(states[0], /正在整理/);
+    assert.match(states[1], /已更新.*3 个历史片段/);
+    assert.match(states[2], /沿用此前.*3 个历史片段/);
+    box.finishMemoryNotice(scope, session);
+    assert.ok(box.memoryNotice(scope, session).includes(states[2]));
+    assert.ok(box.memoryNotice(scope, 'other-session').includes('hidden'));
+    box.account = {id: 2};
+    assert.ok(box.memoryNotice(scope, session).includes('hidden'));
+    box.account = {id: 1};
+    box.updateMemoryNotice(scope, session, {state:'unknown'});
+    assert.equal(target.textContent, states[2]);
+    box.updateMemoryNotice(scope, session, {state:'compacting'});
+    box.finishMemoryNotice(scope, session);
+    assert.equal(target.hidden, true);
+  }
+  console.log('PASS: three memory stream states remain distinct, survive rerender and clear on interruption or session change');
+}
+verifyMemoryNotices().catch(error => { console.error(error); process.exitCode = 1; });

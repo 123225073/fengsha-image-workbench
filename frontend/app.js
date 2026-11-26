@@ -36,10 +36,10 @@ const tools = [
 ];
 
 const scenarios = [
-  { title: "活动宣传", note: "主海报、方图和横幅", route: "poster", art: "activity" },
-  { title: "商品主图", note: "保留商品，替换背景", tool: "background", art: "product" },
-  { title: "内容封面", note: "从标题与参考图开始", tool: "text", art: "cover" },
-  { title: "汇报 PPT", note: "先确认分镜，再逐页出稿", route: "ppt", art: "presentation" }
+  { title: "活动宣传", note: "主海报、方图和横幅", route: "poster", art: "studioActivity" },
+  { title: "商品主图", note: "保留商品，替换背景", tool: "background", art: "original" },
+  { title: "内容封面", note: "从标题与参考图开始", tool: "text", art: "studioCover" },
+  { title: "汇报 PPT", note: "先确认分镜，再逐页出稿", route: "ppt", art: "homePpt" }
 ];
 
 const imageExamples = [
@@ -48,13 +48,14 @@ const imageExamples = [
   ["活动主视觉", "studioActivity", "春日户外茶会，浅紫色花束、木桌和米白桌布，柔和日光，画面中央留白，无文字。"]
 ];
 
-const routeLabels = { home: "工作台首页", tools: "全部工具", scenes: "模板与案例", image: "AI 生图", "image-edit": "图片编辑", poster: "海报工作台", ppt: "PPT 工作台", chat: "AI 对话", jobs: "生成任务", projects: "PPT 项目", assets: "我的素材", credits: "积分与明细", admin: "后台设置" };
+const routeLabels = { home: "工作台首页", tools: "全部工具", scenes: "模板与案例", image: "AI 生图", "image-edit": "图片编辑", poster: "海报工作台", ppt: "PPT 工作台", labs: "创意玩法", chat: "AI 对话", jobs: "生成任务", projects: "PPT 项目", assets: "我的素材", credits: "积分与明细", admin: "后台设置" };
 routeLabels.skills = "Agent 与 Skills";
 const workspaceFields = ["image", "poster", "ppt", "assets", "projects", "uploads", "activeProjectId", "standaloneDrafts"];
 const imageRatios = ["1:1", "4:3", "3:2", "16:9", "5:4", "7:5", "2:1", "21:9", "3:4", "2:3", "9:16", "4:5", "5:7", "1:2", "9:21"];
 const resolutions = { "512 px": 512, "1K": 1024, "1080 px": 1080, "2K": 2048, "3K": 3072, "3840 px": 3840, "4K": 4096 };
 const referenceSlots = Array.from({length: 16}, (_, index) => index ? "reference" + (index + 1) : "reference");
 const generationReferenceSlots = Array.from({length: 16}, (_, index) => index ? "generation-reference" + (index + 1) : "generation-reference");
+const homeReferenceSlots = Array.from({length: 9}, (_, index) => index ? "home" + (index + 1) : "home");
 const studioAssetDragType = "application/x-fengsha-image-asset";
 const pptSlots = Array.from({length: 24}, (_, index) => index ? "ppt" + (index + 1) : "ppt");
 const documentExtensions = ["pdf", "docx", "xlsx", "pptx", "txt", "md", "csv", "tsv", "json", "xml", "html", "log", "rst"];
@@ -79,7 +80,7 @@ function initialState() {
     activeProjectId: "",
     standaloneDrafts: {},
     image: { tool: "mask", prompt: "", ratio: "1:1", resolution: "source", width: 1024, height: 1024, candidates: [], outputs: {}, adopted: "", selection: null, text: "" },
-    poster: { title: "", subtitle: "", date: "", variant: 0, selected: "main", exports: ["main", "square", "wide"] },
+    poster: { title: "", subtitle: "", date: "", variant: 0, selected: "feed", primaryFormat: "feed", exports: ["feed"], styleKey: "campaign", textMode: "ai", batchCount: 2, layoutStyle: "auto", approvedKeys: [], galleryMode: "focus" },
     ppt: { brief: "", requirements: {}, level: "简报", style: "海湾·商务提案", stage: 0, maxStage: 0, active: 0, outline: [], boards: [], pages: [], history: {}, textboxes: {},
       discussion: [], discussionDraft: "", sourceWarnings: [], boardHistory: {}, pageEdits: {}, resolution: "1920x1080" }
   };
@@ -88,6 +89,8 @@ function initialState() {
 let state = initialState();
 let account = null;
 let revision = 0;
+let savedWorkspace = null;
+let savedWorkspaceRevision = 0;
 let identity = 0;
 let needsAdmin = false;
 let localMail = false;
@@ -99,7 +102,7 @@ let savePending = 0;
 const ui = { route: "home", category: "全部", search: "", imageView: "原图", picked: "", selecting: false, homeMode: "image", homePrompt: "", file: {}, fileTarget: "", authMode: "login", assetType: "全部", assetSearch: "", files: [], users: [], localUrls: new Set(), uploading: false };
 let modalAction = null;
 let toastTimer;
-const publicRoutes = new Set(["home", "tools", "scenes", "image", "image-edit", "poster", "ppt", "chat"]);
+const publicRoutes = new Set(["home", "tools", "scenes", "image", "image-edit", "poster", "ppt", "labs", "chat"]);
 const authPaths = {"/login": "login", "/register": "register", "/reset": "reset"};
 let authNext = "";
 let authContinuation = null;
@@ -206,9 +209,15 @@ async function api(path, method = "GET", body) {
     request.headers = { "Content-Type": "application/json" };
     request.body = JSON.stringify(body);
   }
-  const response = await fetch("/api/" + path, request);
-  const result = await response.json();
-  if (!response.ok) throw Object.assign(new Error(result.error || "操作暂时无法完成。"), {status: response.status});
+  let response;
+  try { response = await fetch("/api/" + path, request); }
+  catch { throw new Error("与本地工作台的连接已断开，请检查工作台服务是否正在运行。"); }
+  let result;
+  try { result = await response.json(); }
+  catch {
+    throw Object.assign(new Error(`服务返回了无法读取的响应（HTTP ${response.status}）。`), {status: response.status});
+  }
+  if (!response.ok) throw Object.assign(new Error(result?.error || `请求未完成（HTTP ${response.status}）。`), {status: response.status});
   return result;
 }
 function serializeWorkspace() {
@@ -223,7 +232,76 @@ function setWorkspaceSaveError(error = null) {
   const notice = document.querySelector("#workspace-save-notice");
   if (!notice) return;
   notice.hidden = !error;
-  if (error) notice.querySelector("span").textContent = "草稿尚未保存，当前内容仍保留。" + error.message;
+  if (error) notice.querySelector("span").textContent = (error.projectConflict ? "工作区副本已保存，PPT 项目尚未同步。" : "草稿尚未保存，当前内容仍保留。") + error.message;
+  notice.querySelector("[data-action='download-workspace-draft']").hidden = !error;
+  notice.querySelector("[data-action='retry-workspace-save']").hidden = Boolean(error?.projectConflict);
+  notice.querySelector("a[href='#projects']").hidden = !error?.projectConflict;
+}
+function hydrateWorkspace(workspace = {}) {
+  const defaults = initialState();
+  return {...defaults, ...workspace, image: {...defaults.image, ...workspace.image},
+    poster: {...defaults.poster, ...workspace.poster}, ppt: {...defaults.ppt, ...workspace.ppt}};
+}
+function sameWorkspaceField(left, right) {
+  const canonical = (key, value) => {
+    if (key === "tracked" && Array.isArray(value) && !value.length) return undefined;
+    if (value && typeof value === "object" && !Array.isArray(value)) {
+      return Object.fromEntries(Object.keys(value).sort().map(field => [field, value[field]]));
+    }
+    return value;
+  };
+  return JSON.stringify(left, canonical) === JSON.stringify(right, canonical);
+}
+function changedWorkspaceFields(previous, current) {
+  return workspaceFields.filter(key => !sameWorkspaceField(previous[key], current[key]));
+}
+async function putWorkspace(owner) {
+  const ownerId = account.id;
+  const draft = structuredClone(serializeWorkspace());
+  try {
+    const result = await api("workspace", "PUT", {ownerId, revision, workspace: draft});
+    return {draft, revision: result.revision};
+  } catch (error) {
+    if (error.status !== 409 || !account) throw error;
+    const latest = await api("session");
+    if (owner !== identity || latest.user?.id !== ownerId || account?.id !== ownerId ||
+        !Number.isSafeInteger(latest.user.revision) || latest.user.revision <= revision) throw error;
+    const conflict = () => {
+      const advice = ui.route === "image" ? "可继续按本页参数确认生图。刷新前可下载本页草稿。" : "请先下载本页草稿，保留需要的内容后再刷新。";
+      return Object.assign(new Error("另一个页面已修改相关草稿。" + advice), {status: 409, workspaceEditConflict: true});
+    };
+    if (!savedWorkspace || savedWorkspaceRevision !== revision) throw conflict();
+    const remote = hydrateWorkspace(latest.workspace);
+    const current = serializeWorkspace();
+    const foreign = changedWorkspaceFields(savedWorkspace, remote);
+    const local = changedWorkspaceFields(savedWorkspace, current);
+    const independent = ["image", "poster", "ppt"];
+    const visible = {home: "image", "image-edit": "image"}[ui.route] || ui.route;
+    // Only adopt a whole inactive document. Uploads and project bindings span fields.
+    // Re-read current edits after the fetch so typing during recovery cannot be lost.
+    const incoming = foreign.filter(key => !sameWorkspaceField(remote[key], current[key]));
+    const changedSlots = local.includes("uploads") ? [...new Set([...Object.keys(savedWorkspace.uploads), ...Object.keys(current.uploads)])]
+      .filter(slot => savedWorkspace.uploads[slot] !== current.uploads[slot]) : [];
+    const conflictsWithUploads = incoming.some(scope => changedSlots.some(slot =>
+      workspaceProjects.uploadBelongsTo(scope, slot) || (scope === "image" && /^home\d*$/.test(slot))));
+    if (incoming.length && (ui.uploading || foreign.some(key => !independent.includes(key)) ||
+        local.some(key => key !== "uploads" && !independent.includes(key)) || conflictsWithUploads ||
+        incoming.some(key => local.includes(key) || key === visible || pending.has(key) ||
+          (key === "ppt" && (state.activeProjectId || ui.pptExport))))) {
+      throw conflict();
+    }
+    for (const key of incoming) state[key] = remote[key];
+    if (incoming.includes("image")) {
+      ui.homePrompt = remote.image.homeComposer?.prompt || "";
+      ui.homeMode = remote.image.homeComposer?.mode || "image";
+    }
+    revision = latest.user.revision;
+    savedWorkspaceRevision = revision;
+    savedWorkspace = Object.fromEntries(workspaceFields.map(key => [key, structuredClone(remote[key])]));
+    const merged = structuredClone(serializeWorkspace());
+    const result = await api("workspace", "PUT", {ownerId, revision, workspace: merged});
+    return {draft: merged, revision: result.revision};
+  }
 }
 function flushSave(strict = false) {
   clearTimeout(saveTimer);
@@ -233,10 +311,18 @@ function flushSave(strict = false) {
   const owner = identity;
   const result = queueWrite(async () => {
     if (owner !== identity) return;
-    const result = await api("workspace", "PUT", { revision, workspace: serializeWorkspace() });
+    const result = await putWorkspace(owner);
     if (owner !== identity) return;
     revision = result.revision;
-    await workspaceProjects.sync();
+    savedWorkspaceRevision = revision;
+    savedWorkspace = result.draft;
+    try { await workspaceProjects.sync(); }
+    catch (error) {
+      if (!error.projectConflict || !["home", "image", "image-edit"].includes(ui.route)) throw error;
+      // The account draft already contains all edits. A named PPT project has its own revision.
+      if (owner === identity) setWorkspaceSaveError(error);
+      return;
+    }
     if (owner === identity) setWorkspaceSaveError();
   });
   const tracked = result.catch(error => {
@@ -246,7 +332,7 @@ function flushSave(strict = false) {
   latestWorkspaceSave = tracked;
   // A strict caller handles rejection; keep the shared reference handled too.
   tracked.catch(() => {});
-  return strict ? tracked : tracked.catch(error => { if (identity === owner) notify("尚未保存：" + error.message + " 当前内容仍保留，请恢复连接后重试。"); });
+  return strict ? tracked : tracked.catch(error => { if (identity === owner) notify(error.message); });
 }
 function save() {
   if (!account) return;
@@ -285,14 +371,16 @@ async function applySession(result) {
   revision = account?.revision || 0;
   needsAdmin = result.needsAdmin;
   localMail = result.localMail;
+  ui.ocrAvailable = result.ocrAvailable !== false;
   live.jobs = [];
   live.allJobs = [];
   live.trash = null;
   live.operations = null;
   stopJobUpdates();
-  const defaults = initialState();
-  state = { ...defaults, ...(result.workspace || {}), image: { ...defaults.image, ...result.workspace?.image },
-    poster: {...defaults.poster, ...result.workspace?.poster}, ppt: {...defaults.ppt, ...result.workspace?.ppt} };
+  state = hydrateWorkspace(result.workspace);
+  savedWorkspace = structuredClone(serializeWorkspace());
+  savedWorkspaceRevision = revision;
+  setWorkspaceSaveError();
   if (account) updateWallet({points: account.points, ledger: result.ledger, spent: result.spent});
   Object.assign(ui, { file: {}, files: [], users: [], assetType: "全部", assetSearch: "", homePrompt: "", homeMode: "image", guestChatPrompt: "", guestChatTextOnly: false, picked: "", selecting: false, imageView: "原图", uploading: false });
   ui.imageParameters = {};
@@ -426,23 +514,97 @@ function saveHomeComposer() {
   state.image.homeComposer = {prompt: ui.homePrompt, mode: ui.homeMode};
   save();
 }
-function openModal(title, text, note, label, action) {
+function homeReferencesView(slots) {
+  if (!slots.length) return "";
+  return `<ol class="home-reference-list" aria-label="按顺序使用的参考图">${slots.map((slot, index) => {
+    const file = ui.file[slot];
+    return `<li class="home-reference-item">
+      ${uploadArtwork(file, "upload:" + slot, true, "upload-thumb")}
+      <span class="home-reference-index" title="${esc(file.name)}">图 ${index + 1}</span>
+      ${button("×", "detach-file", slot, "ghost", `aria-label="移除图 ${index + 1} ${esc(file.name)}" ${ui.uploading ? "disabled" : ""}`)}
+    </li>`;
+  }).join("")}</ol>`;
+}
+function writeReferenceOrder(slots, files) {
+  slots.forEach((slot, index) => {
+    if (files[index]) assignFile(slot, files[index]);
+    else {
+      delete ui.file[slot];
+      delete state.uploads[slot];
+    }
+  });
+}
+function openModal(title, text, note, label, action, options = "") {
   document.querySelector("#modal-title").textContent = title;
   document.querySelector("#modal-text").textContent = text;
   document.querySelector("#modal-note").textContent = note;
   document.querySelector("#modal-confirm").textContent = label;
+  const fields = modal.querySelector("#modal-options");
+  fields.innerHTML = options;
+  fields.hidden = !options;
   modalAction = action;
   modal.showModal();
 }
 function scenarioCards() {
   return scenarios.map(item => {
     const target = item.tool ? `data-action="open-tool" data-value="${item.tool}"` : `data-action="route" data-value="${item.route}"`;
-    return `<button class="card scene" ${target}>${art(item.art, undefined, false)}<span class="scene-label"><b>${item.title} ↗</b><span class="meta">${item.note}</span></span></button>`;
+    return `<button type="button" class="card scene" ${target}><img class="scene-cover" src="/frontend/samples/${item.art}.webp" alt="" width="${crops[item.art][0]}" height="${crops[item.art][1]}" loading="lazy" decoding="async"><span class="scene-label"><b>${item.title}</b><span class="meta">${item.note}</span>${studioIcon("arrow")}</span></button>`;
   }).join("");
 }
+function studioIcon(name) {
+  return `<svg class="studio-icon" aria-hidden="true" focusable="false"><use href="#i-${name}"/></svg>`;
+}
+content.addEventListener("pointerover", event => {
+  const exhibit = event.target.closest(".home-exhibit");
+  if (!exhibit || exhibit.contains(event.relatedTarget) || event.pointerType !== "mouse" ||
+      !matchMedia("(hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference)").matches) return;
+  let frame = 0;
+  let x = event.clientX;
+  let y = event.clientY;
+  function updateTilt(pointer) {
+    x = pointer.clientX;
+    y = pointer.clientY;
+    if (frame) return;
+    frame = requestAnimationFrame(() => {
+      frame = 0;
+      const bounds = exhibit.getBoundingClientRect();
+      if (!bounds.width || !bounds.height) return;
+      exhibit.style.setProperty("--exhibit-yaw", (x - bounds.left - bounds.width / 2) * 12 / bounds.width + "deg");
+      exhibit.style.setProperty("--exhibit-pitch", (bounds.top + bounds.height / 2 - y) * 7 / bounds.height + "deg");
+    });
+  }
+  exhibit.addEventListener("pointermove", updateTilt, {passive: true});
+  exhibit.addEventListener("pointerleave", () => {
+    exhibit.removeEventListener("pointermove", updateTilt);
+    cancelAnimationFrame(frame);
+    exhibit.style.removeProperty("--exhibit-yaw");
+    exhibit.style.removeProperty("--exhibit-pitch");
+  }, {once: true});
+  updateTilt(event);
+});
+function homeExhibit(mode) {
+  const examples = {
+    image: ["homePhoto", "山野乌龙", "商品摄影"],
+    poster: ["homePoster", "春日茶会", "活动海报"],
+    ppt: ["homePpt", "项目工作汇报", "演示封面"],
+    chat: ["studioCover", "午后茶席", "创意构图"]
+  };
+  const [key, title, format] = examples[mode];
+  const previews = ["homePpt", "homePoster", "homePhoto"].filter(item => item !== key).slice(0, 2);
+  const media = mediaAttrs("sample:exhibit-" + key, sampleDescriptor(key));
+  return `<button type="button" class="home-exhibit is-holo-stage" data-exhibit-mode="${mode}" ${media} aria-label="查看${title}${format}示例大图">
+    <span class="exhibit-grid" aria-hidden="true"></span>
+    <span class="exhibit-shelf" aria-hidden="true"></span>
+    <span class="exhibit-stack" aria-hidden="true">
+      ${[...previews, key].map((item, index) => `<span class="exhibit-print print-${index}"><img src="/frontend/samples/${item}.webp" alt="" width="${crops[item][0]}" height="${crops[item][1]}" draggable="false"><span class="exhibit-glare"></span></span>`).join("")}
+    </span>
+    <span class="exhibit-caption"><span><small>${format} · 3D 全息展台</small><b>${title}</b></span><span class="exhibit-expand">${studioIcon("expand")}</span></span>
+  </button>`;
+}
 function homeView() {
-  const shortcuts = [["AI 生图", "text"], ["圈选修改", "mask"], ["换背景", "background"], ["裁剪缩放", "crop"]];
+  const shortcuts = [["AI 生图", "text", "image"], ["圈选修改", "mask", "mask"], ["换背景", "background", "assets"], ["裁剪缩放", "crop", "crop"]];
   const modes = [["AI 生图", "image"], ["海报", "poster"], ["PPT", "ppt"], ["AI 对话", "chat"]];
+  const capabilities = ["文生图 · 局部精修", "商业海报设计", "AI 商业演示文稿", "3D 实时样机预览"];
   const placeholders = {
     image: "描述你想创作的画面，或添加参考图",
     poster: "输入海报主题，例如春日茶集新品试饮",
@@ -452,22 +614,26 @@ function homeView() {
   const actionLabels = {image: "打开生图工作台", poster: "开始设计海报", ppt: "准备汇报", chat: "进入 AI 对话"};
   const examples = {image: ["商品摄影", imageExamples[0][2]], poster: ["活动海报", "春日茶会新品试饮"], ppt: ["项目进展汇报", "给部门负责人汇报项目阶段进展、当前风险和下月计划。"], chat: ["创意起步", "帮我梳理一个新品宣传图的构图思路。"]};
   const [exampleName, examplePrompt] = examples[ui.homeMode];
-  return `<section class="section" data-od-id="home-hero" aria-labelledby="creation-title">
+  const homeSlots = homeReferenceSlots.filter(slot => ui.file[slot]?.url);
+  return `<section class="section home-hero-3d" data-od-id="home-hero" aria-labelledby="creation-title">
     <div class="creation-content">
-      <h1 id="creation-title" tabindex="-1">风沙生图工作台</h1>
+      <div class="hero-kicker"><span class="hero-kicker-dot" aria-hidden="true"></span><span>风沙视觉引擎 · 全能商业创作工作台</span></div>
+      <h1 id="creation-title" tabindex="-1">风沙创作工作台</h1>
+      <div class="hero-capabilities" aria-label="核心能力">${capabilities.map(item => `<span class="hero-cap-tag">${item}</span>`).join("")}</div>
       <div class="creation-modes" role="group" aria-label="创作类型">${modes.map(([label, mode]) => button(label, "home-mode", mode, "ghost", `aria-pressed="${active(ui.homeMode === mode)}"`)).join("")}</div>
       <div class="creation-composer" ${ui.homeMode === "image" ? 'data-drop-target="home"' : ""}>
         <textarea class="textarea" aria-label="创作需求" data-field="home" maxlength="12000" placeholder="${placeholders[ui.homeMode]}">${esc(ui.homePrompt)}</textarea>
-        ${ui.homeMode === "image" && ui.file.home?.url ? `<div class="home-reference">${uploadArtwork(ui.file.home, "upload:home", true, "upload-thumb")}<span>${esc(ui.file.home.name)}</span>${button("移除参考图", "detach-file", "home", "ghost")}</div>` : ""}
-        <div class="row-between creation-actions"><div class="row">${ui.homeMode === "image" ? button("＋ 参考图", "file", "home", "ghost", 'aria-label="添加参考图"') : ""}
+        ${ui.homeMode === "image" ? homeReferencesView(homeSlots) : ""}
+        <div class="row-between creation-actions"><div class="row">${ui.homeMode === "image" ? button(`＋ 参考图 ${homeSlots.length}/${homeReferenceSlots.length}`, "file", "home", "ghost", `aria-label="添加参考图，已选 ${homeSlots.length} 张，最多 9 张" ${homeSlots.length >= homeReferenceSlots.length || ui.uploading ? "disabled" : ""}`) : ""}
           ${button(`试试${exampleName}`, "home-example", examplePrompt, "ghost")}</div>${button(actionLabels[ui.homeMode], "home-create", "", "primary")}</div>
       </div>
     </div>
+    ${homeExhibit(ui.homeMode)}
     ${ui.guestImport ? `<div class="row workbench-crumb">${workbenchLinks()}</div>` : ""}
   </section>
   <section class="section" data-od-id="home-tools">
     <div class="row-between section-head"><h2>常用工具</h2><a class="btn btn-ghost" href="#tools">查看全部工具 →</a></div>
-    <div class="row quickbar">${shortcuts.map(([label, id]) => button(label, "open-tool", id)).join("")}</div>
+    <div class="quickbar">${shortcuts.map(([label, id, icon]) => `<button type="button" class="home-tool" data-action="open-tool" data-value="${id}"><span class="home-tool-icon">${studioIcon(icon)}</span><span>${label}</span>${studioIcon("arrow")}</button>`).join("")}</div>
   </section>
   <section class="section" data-od-id="home-scenes">
     <div class="row-between section-head"><h2>按用途创作</h2><a class="btn btn-ghost" href="#scenes">模板与案例 →</a></div>
@@ -582,7 +748,7 @@ function uploadZone(target, title, slots, helper, limit = slots.length) {
   const label = multiple ? "添加参考图" : files.length ? "更换原图" : "上传原图";
   return `<div class="upload-zone" tabindex="0" data-drop-target="${target}" aria-label="${title}，支持粘贴或拖入">
     <div class="upload-head"><strong>${title}${multiple ? ` <small class="meta">${files.length}/${limit}</small>` : ""}</strong>${button(label, "file", target, "secondary", ui.uploading || (multiple && files.length >= limit) ? "disabled" : "")}</div>
-    ${files.length ? `<div class="upload-list">${files.map(slot => `<div class="upload-item">${uploadArtwork(ui.file[slot], "upload:" + slot, true, "upload-thumb")}<span title="${esc(ui.file[slot].name)}">${esc(ui.file[slot].name)}</span>${button(target === "generation-reference" ? "×" : "移除", "detach-file", slot, "ghost", `aria-label="移除 ${esc(ui.file[slot].name)}"`)}</div>`).join("")}</div>` : ""}
+    ${files.length ? `<div class="upload-list">${files.map((slot, index) => `<div class="upload-item">${uploadArtwork(ui.file[slot], "upload:" + slot, true, "upload-thumb")}<span title="${esc(ui.file[slot].name)}">${target === "generation-reference" ? `图 ${index + 1} · ` : ""}${esc(ui.file[slot].name)}</span>${button(target === "generation-reference" ? "×" : "移除", "detach-file", slot, "ghost", `aria-label="移除 ${esc(ui.file[slot].name)}"`)}</div>`).join("")}</div>` : ""}
     <p class="meta">${helper}</p></div>`;
 }
 
@@ -612,7 +778,7 @@ function generationGallery() {
     return `<article class="studio-result">
       <div class="row-between studio-result-head"><h3>${esc(job.label)}</h3><span class="meta">${esc(details)} ${asset ? jobElapsed(job) : ""}</span></div>
       ${asset ? `<div class="studio-result-image">${uploadArtwork(uploadDescriptor(asset), "generation:" + asset.id, true, asset.mime === "image/svg+xml" ? "studio-vector-preview" : "", true)}</div>
-        <div class="row studio-result-actions">${format === "gif" ? button("加入拼接", "add-animation-asset", asset.id) : ""}${asset.mime === "image/svg+xml" ? "" : button("圈选修改", "use-upload", asset.id) + button("用作海报产品图", "use-poster-product", asset.id, "ghost") + button("设为参考图", "reference-file", asset.id, "ghost")}<a class="btn btn-ghost" href="/api/assets/${esc(asset.id)}/download">下载${format === "still" ? "" : " " + format.toUpperCase()}</a>${asset.jobId ? button("提示词", "asset-detail", asset.id, "ghost") : ""}</div>`
+        <div class="row studio-result-actions">${format === "gif" ? button("加入拼接", "add-animation-asset", asset.id) : ""}${asset.mime === "image/svg+xml" ? "" : button("圈选修改", "use-upload", asset.id) + button("用作海报产品图", "use-poster-product", asset.id, "ghost") + button("设为参考图", "reference-file", asset.id, "ghost") + button("3D 样机", "open-mockup-asset", asset.id, "ghost")}<a class="btn btn-ghost" href="/api/assets/${esc(asset.id)}/download">下载${format === "still" ? "" : " " + format.toUpperCase()}</a>${asset.jobId ? button("提示词", "asset-detail", asset.id, "ghost") : ""}</div>`
         : `<div class="studio-result-status">${jobProgress(job)}${jobPreview(job)}${job.error ? `<p class="meta">${esc(job.error)}</p>` : job.status === "succeeded" ? '<p class="meta">图片已移入回收站或暂不可用。</p>' : ""}${job.status === "queued" ? button("取消任务", "cancel-live-job", job.id, "ghost") : ""}</div>`}
       <div class="row studio-result-actions">${jobErrorLink(job) || (format === "gif" ? button("任务详情", "job-detail", job.id, "ghost") : "")}${button("删除记录", "delete-live-job", job.id, "ghost")}</div>
     </article>`;
@@ -681,10 +847,16 @@ function generationView() {
   const draft = imageGeneration();
   const count = [1, 2, 3, 4].includes(draft.count) ? draft.count : 1;
   const refs = imageInputs(draft.tool);
-  const capability = imageCapability(draft.tool, refs.length);
+  const referenceCount = generationReferenceSlots.filter(slot => ui.file[slot]?.url).length;
+  const capability = imageCapability(draft.tool, referenceCount);
   const model = modelFor("image", capability, draft.model).selected;
-  const referenceHint = refs.length ? "生成时会使用这些参考图。可拖入、上传或粘贴。"
+  let referenceHint = referenceCount ? "生成时按图号顺序使用参考图。可拖入、上传或粘贴。"
     : "可拖入、上传或粘贴参考图，也可以直接用文字生成。";
+  if (referenceCount && account && !model) {
+    referenceHint = `已保留全部 ${referenceCount} 张参考图，暂无支持当前参考图数量的已上架模型。请减少参考图或上架适用模型。`;
+  } else if (model && referenceCount > model.maxReferences) {
+    referenceHint = `已保留全部 ${referenceCount} 张参考图。当前模型最多接收 ${model.maxReferences} 张，请切换模型或移除多余参考图后生成。`;
+  }
   const files = studioAssetList();
   const links = workbenchLinks();
   return `<section class="section studio-workbench" data-od-id="image-generation" data-studio-format="${format}"><div class="studio-grid">
@@ -705,7 +877,7 @@ function generationView() {
       ${format !== "still" ? nativeStudioIntro(format) : ""}
       ${format === "gif" ? `<details class="studio-composer-disclosure"><summary>拼接已有图片或动图</summary>${window.AnimationComposer?.render() || ""}</details>` : ""}
       ${format === "svg" ? "" : `<div data-studio-assets="${files.map(file => file.id).join(",")}">${studioAssets(files)}</div>`}
-      <div class="studio-gallery-heading row-between"><h2 id="generation-gallery-title">生成记录</h2>${button("生成任务", "open-jobs", "", "ghost")}</div>
+      <div class="studio-gallery-heading row-between"><h2 id="generation-gallery-title">历史生成记录</h2>${button("生成任务", "open-jobs", "", "ghost")}</div>
       <div data-generation-gallery>${generationGallery()}</div>
     </section>
   </div></section>`;
@@ -765,21 +937,21 @@ function requestNativeImage() {
   if (format === "still") return;
   const draft = nativeStudioDraft(format);
   const prompt = draft.prompt.trim();
-  if (!prompt) return notify(format === "gif" ? "请描述画面和动作。" : "请描述想生成的矢量图形。");
+  if (!prompt) return imageNotSubmitted(format === "gif" ? "请描述画面和动作。" : "请描述想生成的矢量图形。");
   const imageIds = format === "gif" ? imageInputs(imageGeneration().tool) : [];
   const model = modelFor("image", nativeStudioCapability(format, imageIds.length), draft.model).selected;
-  if (!model) return notify("当前没有符合条件的已启用模型。");
+  if (!model) return imageNotSubmitted("当前没有符合条件的已启用模型。");
   const size = studioOutputSize(format, draft, model);
-  if (!size) return notify(`请填写 64–${studioSizeChoices(format, draft, model).maxEdge} 像素之间的整数宽、高。`);
+  if (!size) return imageNotSubmitted(`请填写 64–${studioSizeChoices(format, draft, model).maxEdge} 像素之间的整数宽、高。`);
   const output = {format, method: draft.method};
   if (format === "gif") {
     if (!validGifTiming(draft)) {
-      return notify(draft.method === "sheet" ? "请选择分镜帧数，并填写每帧 20–2000 毫秒（按 10 毫秒递增）。"
+      return imageNotSubmitted(draft.method === "sheet" ? "请选择分镜帧数，并填写每帧 20–2000 毫秒（按 10 毫秒递增）。"
         : "请填写 2–16 帧，每帧 20–2000 毫秒（按 10 毫秒递增）。");
     }
     Object.assign(output, {frames: draft.frames, frameDurationMs: draft.duration});
   }
-  if (imageIds.length > model.maxReferences) return notify(`当前模型最多接收 ${model.maxReferences} 张参考图。`);
+  if (imageIds.length > model.maxReferences) return imageNotSubmitted(`当前模型最多接收 ${model.maxReferences} 张参考图。`);
   return confirmImages("image", model, [{label: studioFormats[format], prompt, imageIds, size, output,
     context: {operation: "generate"}}], null, null, [
       format === "gif" ? `GIF · ${gifDuration(draft)}` : "SVG 矢量图", studioSizeText(size),
@@ -942,7 +1114,7 @@ function imageView() {
       <header class="edit-canvas-header row-between"><div><p class="meta">${status} <span data-edit-source-size>${showCandidate ? "" : editSourceLabel()}</span></p><h2>${esc(name || "添加要编辑的图片")}</h2></div>
         <div class="row">${showCandidate ? button("返回底图", "choose-image", "") : isMask && original ? button(drawing ? "结束圈选" : "继续圈选", "region-draw", "", "secondary", `aria-pressed="${Boolean(drawing)}"`) : ""}
         ${showCandidate ? button("用于海报", "use-poster-product", imageCandidateFile(selected).id, "primary") : ""}
-        ${original ? `<button type="button" class="btn btn-ghost" data-open-media="${esc(mediaId)}">查看大图</button>` : ""}</div></header>
+        ${original ? `<button type="button" class="btn btn-ghost" data-open-media="${esc(mediaId)}">查看大图</button>${button("3D 样机", "open-mockup-media", mediaId, "ghost")}` : ""}</div></header>
       <div class="image-stage edit-stage" data-drop-target="image">${original
         ? `<div id="photo-canvas" class="photo-canvas${drawing ? " selecting" : ""}" ${showCandidate ? "" : "data-edit-original"} style="--stage-ratio:${stageRatio}" aria-label="图片画布">${displayed}${selection}</div>`
         : `<div class="studio-empty"><h3>把图片拖到这里</h3><p class="meta">也可点击左侧素材，或粘贴图片。</p>${button("上传原图", "file", "image")}</div>`}</div>
@@ -1050,224 +1222,670 @@ function researchModeField(field, mode, locked) {
     `<option value="${value}" ${(mode || "auto") === value ? "selected" : ""}>${label}</option>`).join("")}</select></label>`;
 }
 
-function pptView() {
-  const ppt = state.ppt;
-  normalizePptDraft(ppt);
-  const plan = pptPlan(ppt);
-  const busy = pending.has("ppt") || scopeInProgress("ppt");
-  const locked = busy ? "disabled" : "";
-  const submitLocked = pending.has("ppt") ? "disabled" : "";
-  const sessionLocked = pending.has("ppt") || ui.uploading ? "disabled" : "";
-  const steps = ["需求沟通", "确认大纲", "分镜总览", "成稿与导出"].map((label, index) => index !== ppt.stage && index <= ppt.maxStage
-    ? button(label, "ppt-step", index, "ghost")
-    : `<span ${index === ppt.stage ? 'aria-current="step"' : ""}>${label}</span>`).join("");
-  let body;
-  if (ppt.stage === 0) {
-    const files = pptSlots.filter(key => ui.file[key]);
-    body = `<div class="work-grid ppt-intake-grid"><div class="card stack ppt-intake"><h2>和 AI 沟通汇报需求</h2>
-      <label class="field">汇报内容<textarea class="textarea" data-field="ppt-brief" ${ppt.discussion.length ? "" : 'data-ai-send="ppt-discuss"'} maxlength="6000" ${locked} placeholder="描述主题、听众和汇报目标。也可以只上传资料。">${esc(ppt.brief)}</textarea></label>
-      <div class="stack upload-zone" data-drop-target="ppt"><div class="row">${button("添加资料", "file", "ppt", "secondary", files.length === pptSlots.length ? "disabled" : locked)}<span class="meta">${files.length} / ${pptSlots.length} 份</span>${button("使用项目汇报示例", "ppt-sample", "", "ghost", locked)}</div>
-      <p class="meta">支持拖入或多选 PDF、Word、Excel、PPTX、图片和文本。单份最多 12 MB。</p>
-      ${files.length ? `<div class="ppt-source-list" aria-label="已添加资料">${files.map(key => `<div class="row">${ui.file[key].url ? uploadArtwork(ui.file[key], "upload:" + key, true, "upload-thumb") : ""}<span>${esc(ui.file[key].name)}</span>${button("移除附件", "detach-file", key, "ghost", locked)}</div>`).join("")}</div>` : ""}
-      ${files.some(key => /\.pptx$/i.test(ui.file[key].name)) ? `<label class="field">参考模板（选填）
-        <select class="input" data-field="ppt-template-asset" ${locked}><option value="">仅作为内容资料</option>
-          ${files.filter(key => /\.pptx$/i.test(ui.file[key].name)).map(key => `<option value="${esc(ui.file[key].id)}" ${ppt.templateAssetId === ui.file[key].id ? "selected" : ""}>${esc(ui.file[key].name)}</option>`).join("")}
-        </select></label>` : ""}</div>
-      ${ppt.sourceWarnings.length ? `<details><summary>资料读取提示（${ppt.sourceWarnings.length}）</summary><ul>${ppt.sourceWarnings.map(warning => `<li>${esc(warning)}</li>`).join("")}</ul></details>` : ""}
-      ${ppt.discussion.length ? `<div class="ppt-discussion" aria-label="需求沟通记录">${ppt.discussion.map((turn, index) =>
-        `<p class="ppt-turn"><b>你</b>${esc(turn?.question)}</p><article class="ppt-turn"><b>AI</b>${pptReplyText(turn?.reply)}${turn?.webSearch ? workspaceCommercial.searchSources(turn.webSearch, "ppt-turn-" + index, index === ppt.discussion.length - 1) : ""}</article>`).join("")}</div>
-        <label class="field">继续补充<textarea class="textarea" data-field="ppt-discussion" data-ai-send="ppt-discuss" maxlength="3000" ${locked} placeholder="回答 AI 的问题，或补充新的要求">${esc(ppt.discussionDraft)}</textarea></label>` : ""}
-      ${pptStreamPreview()}
-      <div class="row ppt-intake-actions">${button(pending.get("ppt") === "discuss" ? "正在沟通…" : ppt.discussion.length ? "发送补充" : "开始需求沟通", "ppt-discuss", "", "primary", locked + " " + aiSendShortcut)}
-      ${button("联网搜索并发送", "ppt-search-send", "", "accent-outline", locked)}
-      ${button(pending.get("ppt") === "outline" ? "正在生成大纲…" : "需求已确认，生成大纲", "ppt-outline", "", "primary", ppt.discussion.length ? locked : "disabled")}</div>
-      <p class="meta">需求沟通和大纲按语言模型实际 Token 结算。</p></div>
-      <aside class="card stack ppt-intake-options">
-      <details class="ppt-requirements"><summary>补充汇报要求（选填）</summary><div class="stack">
-        <p class="meta">已有明确要求可在这里补充，也可以直接在对话中说明。</p>
-        <label class="field">听众<input class="input" data-field="ppt-requirement-audience" maxlength="160" value="${esc(ppt.requirements?.audience || '')}" placeholder="例如部门负责人、业务新同事" ${locked}></label>
-        <label class="field">希望听众采取的行动<input class="input" data-field="ppt-requirement-goal" maxlength="300" value="${esc(ppt.requirements?.goal || '')}" placeholder="例如批准试点预算、掌握操作流程" ${locked}></label>
-        <div class="ppt-requirements-numbers"><label class="field">时长（分钟）<input class="input" type="number" min="1" max="240" data-field="ppt-requirement-duration" value="${esc(ppt.requirements?.duration || '')}" ${locked}></label>
-        <label class="field">期望页数<input class="input" type="number" min="1" max="24" data-field="ppt-requirement-pageCount" value="${esc(ppt.requirements?.pageCount || '')}" ${locked}></label></div>
-        <label class="field">必须保留的事实与限制<textarea class="textarea" data-field="ppt-requirement-mustInclude" maxlength="1200" placeholder="关键数据、来源、必须覆盖的内容或不应出现的信息" ${locked}>${esc(ppt.requirements?.mustInclude || '')}</textarea></label>
-      </div></details>
-      <label class="field">详细程度<select class="input" data-field="ppt-level">${["简报","标准","详细"].map(value => `<option ${ppt.level === value ? "selected" : ""}>${value}</option>`).join("")}</select></label>
-      ${workspacePptTemplates.summary(ppt.style, locked)}
-      ${button("已有内容，手动整理大纲", "ppt-manual-outline", "", "secondary", locked)}
-      <p class="meta">已有大纲可以直接填写，确认后进入分镜出图。</p>
-      ${modelSelect("ppt-language-model", "chat", "text", ppt.languageModel, "语言模型")}
-      ${researchModeField("ppt-search-mode", ppt.searchMode, locked)}
-      <p class="meta">「联网搜索并发送」会为本轮重新查找公开资料。回复可展开查看来源。</p></aside></div>`;
-  } else if (ppt.stage === 1) {
-    const hasBoards = ppt.boards.some(Boolean);
-    const boardLabel = hasBoards ? "确认大纲，补齐分镜图" : "确认大纲，生成分镜图";
-    const proposalRows = pptProposalRows(ppt);
-    const preview = proposalRows.length > 0;
-    const planned = preview ? pptPlan({...ppt, outline: ppt.refineProposal.outline}) : plan;
-    const pageLocked = preview ? "disabled" : locked;
-    const textLocked = preview ? "readonly" : locked;
-    const scopedPage = ui.pptRefineTarget?.ppt === ppt ? ui.pptRefineTarget.page : null;
-    const refineStatus = ui.pptRefineStatus?.ppt === ppt ? ui.pptRefineStatus.message : "";
-    const turns = (ppt.refineTurns || []).map((turn, index) => ({turn, index}))
-      .filter(({turn}) => (turn.page ?? null) === scopedPage);
-    const outlineRows = preview ? proposalRows : ppt.outline.map((slide, index) => ({slide, index, change: ""}));
-    body = `<div class="work-grid ppt-outline-grid"><div class="card stack"><div class="row-between"><h2>逐页确认大纲</h2>
-      <div class="row">${button("导出原生可编辑 PPTX", "ppt-export-native", "", "secondary", ui.pptExport ? "disabled" : pageLocked)}
-      ${button("先调整页面", "ppt-review-outline", "", "secondary", pageLocked)}
-        ${button(boardLabel, "ppt-board", "", "primary", pageLocked)}</div></div>
-      ${live.imageSubmissions.has("ppt") ? activeJobProgress("正在提交分镜任务", live.imageSubmissions.get("ppt")) : ""}
-      <p class="meta">确认后按所选模板逐页生成分镜图，提交前可查看费用。</p>
-      <button type="button" class="btn btn-secondary ppt-refine-jump" data-action="ppt-jump-refine">对照大纲与 AI 沟通 ↓</button>
-      <div class="row">
-        <label class="row"><input type="checkbox" data-field="ppt-agenda" ${(ppt.agenda ?? ppt.structure) ? "checked" : ""} ${pageLocked}> 添加目录页</label>
-        <label class="row"><input type="checkbox" data-field="ppt-structure" ${ppt.structure ? "checked" : ""} ${pageLocked}> 添加编号章节页</label>
-      </div>
-      ${ppt.structure || ppt.agenda ? `<details open><summary>预定页序（${planned.length} 页）</summary><ol class="ppt-plan-order">${planned.map(page => `<li><span class="meta">${esc(pptLayouts[page.layout])}</span> ${esc(page.number ? page.number + "  " : "")}${esc(page.title)}</li>`).join("")}</ol></details>` : ""}
-      ${ppt.structure ? '<p class="meta">需要自定分组时，在某页填入章节标题。留空时按已有章节页分组，或自动均分为最多四章。</p>' : ""}
-      ${outlineRows.map(({slide: [title, detail, layout, chapter], index, change}) => `<div class="stack ppt-outline-page" ${change ? "data-ppt-outline-change" : ""}>
-      ${change ? `<strong class="meta">待${change} · ${change === "删除" ? "原" : ""}第 ${index + 1} 页</strong>` : ""}
-      <div class="row-between"><label class="outline-line"><span class="num">${index + 1}</span><input class="input" aria-label="第 ${index + 1} 页标题" data-field="ppt-title" data-index="${index}" maxlength="120" value="${esc(title)}" ${textLocked}></label>
-        ${preview ? "" : button("和 AI 改本页", "ppt-refine-page", index + 1, "secondary", pageLocked)}</div>
-      <textarea class="textarea" aria-label="第 ${index + 1} 页内容" data-field="ppt-detail" data-index="${index}" maxlength="2000" ${textLocked}>${esc(detail)}</textarea>
-      <label class="field">第 ${index + 1} 页版式<select class="input" data-field="ppt-layout" data-index="${index}" ${pageLocked}>${Object.entries(pptLayouts).map(([key,label]) => `<option value="${key}" ${(layout || (index === 0 ? "cover" : "points")) === key ? "selected" : ""}>${label}</option>`).join("")}</select></label>
-      ${ppt.structure ? `<label class="field">从本页开启新章节（选填）<input class="input" data-field="ppt-chapter" data-index="${index}" maxlength="60" value="${esc(chapter || "")}" ${pageLocked}></label>` : ""}</div>`).join("")}
-      ${button(boardLabel, "ppt-board", "", "primary", pageLocked)}</div>
-      <aside class="card stack ppt-outline-tools">
-      <section class="stack" aria-label="分镜生成设置">
-        ${workspacePptTemplates.summary(ppt.style, locked, "更换模板")}
-        ${modelSelect("ppt-model", "image", "generate", ppt.model)}
-        ${pptResolutionControl(ppt)}
-      </section>
-      <section id="ppt-outline-assistant" class="ppt-outline-assistant stack"><h3>对照大纲与 AI 沟通</h3>
-      <div class="row-between"><strong>${scopedPage ? `第 ${scopedPage} 页 · ${esc(ppt.outline[scopedPage - 1]?.[0])}` : "整稿沟通"}</strong>
-        ${scopedPage ? button("切换到整稿", "ppt-refine-page", "", "secondary", locked) : '<span class="meta">页码按左侧大纲</span>'}</div>
-      ${turns.length ? `<div class="ppt-discussion" aria-label="大纲修改对话">${turns.map(({turn,index}) => `<p class="ppt-turn"><b>你</b>${esc(turn.question)}</p><article class="ppt-turn"><b>AI</b>${pptReplyText(turn.reply)}${turn.webSearch ? workspaceCommercial.searchSources(turn.webSearch, "ppt-refine-" + index) : ""}</article>`).join("")}</div>` : ""}
-      <label class="field">修改要求<textarea class="textarea" data-field="ppt-refine" data-ai-send="ppt-refine-discuss" maxlength="3000" ${locked} placeholder="${scopedPage ? "例如：把本页改成一句简短的结束语。" : "例如：精简第 3 页，在第 8 页后插入一页案例。"}">${esc(scopedPage ? ui.pptRefineTarget.draft || "" : ppt.refineDraft || "")}</textarea></label>
-      ${modelSelect("ppt-language-model", "chat", "text", ppt.languageModel, "语言模型")}
-      <div class="row ppt-refine-actions">${button(pending.get("ppt") === "discuss" ? "AI 回复中…" : "发送给 AI", "ppt-refine-discuss", "", turns.length ? "accent-outline" : "primary", locked + " " + aiSendShortcut)}${button(pending.get("ppt") === "outline" ? "正在生成调整稿…" : "生成调整稿", "ppt-refine-generate", "", turns.length ? "primary" : "accent-outline", locked)}</div>
-      <p class="meta">先讨论修改意见。生成的调整稿需确认应用，按语言模型实际用量计费。</p>${pptStreamPreview()}
-      ${refineStatus ? `<p class="notice" role="status" tabindex="-1" data-ppt-refine-status>${esc(refineStatus)}</p>` : ""}
-      ${preview ? `<div class="stack ppt-refine-result" tabindex="-1" data-ppt-refine-result><strong role="status">调整稿已就绪 · ${proposalRows.filter(row => row.change).length} 处改动</strong>
-        <div class="row ppt-refine-actions">${button("应用调整稿", "ppt-refine-apply", "", "primary", locked)}${button("放弃调整稿", "ppt-refine-discard", "", "ghost", locked)}</div>
-        <details open><summary>查看改动（应用后共 ${ppt.refineProposal.outline.length} 页）</summary><div class="ppt-proposal-pages">${pptProposalPreview(proposalRows)}</div></details></div>` : ""}
-      ${ppt.outlineWebSearch ? workspaceCommercial.searchSources(ppt.outlineWebSearch, "ppt-outline", true) : ""}
-      ${pptExportStatus(ppt)}
-      ${button("手动重新整理大纲", "ppt-manual-outline", "", "ghost", locked)}</section></aside></div>`;
-  } else {
-    const ready = ppt.stage === 3;
-    const editLocked = canEditStoryboard(ppt) ? "" : "disabled";
-    const asset = ui.files.find(file => file.id === (ready ? ppt.pages : ppt.boards)[ppt.active]);
-    const edit = ppt.pageEdits?.[ppt.active] || {};
-    const versions = (ready ? ppt.history : ppt.boardHistory)?.[ppt.active] || [];
-    const pageVersions = [...new Set([asset?.id, ...(Array.isArray(versions) ? [...versions].reverse() : []),
-      ready ? ppt.boards[ppt.active] : null])].filter(visualExists);
-    const pageJobMessage = pptPageJobMessage(ppt.active, asset?.id);
-    const boardCount = plan.filter((_, index) => visualExists(ppt.boards[index])).length;
-    const complete = boardCount === plan.length;
-    const imageComplete = plan.every((_, index) => visualExists(ppt.pages[index]));
-    const thumbnails = plan.map(({title, layout}, index) => `<button class="slide-tile" data-media-select data-action="ppt-slide" data-value="${index}" aria-pressed="${active(ppt.active === index)}">${slide(index)}<span class="meta">第 ${index + 1} 页 · ${esc(pptLayouts[layout])} · ${esc(title)}</span></button>`).join("");
-    body = `<div class="work-grid ppt-review-grid"><div class="card stack ppt-review"><div class="row-between">
-      <h2>${ready ? "成稿预览" : "分镜总览"}</h2>
-      ${ready ? "" : `<div class="row" role="group" aria-label="分镜页面管理">
-        ${button("＋ 添加页面", "ppt-add-page", "", "secondary", plan.length >= 60 ? "disabled" : editLocked)}
-        ${button("编辑本页", "ppt-edit-page", "", "secondary", editLocked)}
-        ${button("删除本页", "ppt-remove-page", "", "ghost", plan.length <= 1 ? "disabled" : editLocked)}
-      </div>`}</div>
-      <div class="ppt-preview" tabindex="-1" aria-label="幻灯片预览">
-        <div class="slide-large">${slide(ppt.active, true)}</div>
-        ${button("‹", "ppt-slide-step", "-1", "secondary", 'aria-label="上一页" ' + (ppt.active === 0 ? "disabled" : ""))}
-        ${button("›", "ppt-slide-step", "1", "secondary", 'aria-label="下一页" ' + (ppt.active >= plan.length - 1 ? "disabled" : ""))}
-      </div>
-      <div class="row-between ppt-preview-caption"><span class="meta">第 ${ppt.active + 1} / ${plan.length} 页</span>
-        <span class="meta">${asset ? "点击图片放大，左右方向键翻页" : "本页尚无图片"}</span></div>
-      <div class="ppt-page-job-notice" data-ppt-page-status="${ppt.active}" data-asset="${esc(asset?.id || "")}" role="status"${pageJobMessage ? "" : " hidden"}>${pageJobMessage}</div>
-      <div class="ppt-page-image-controls">
-        <label class="field">本页使用的图片
-          <select class="input" data-field="ppt-page-image" ${pageVersions.length ? submitLocked : "disabled"}>
-            ${asset ? "" : '<option value="" selected disabled>暂无页图</option>'}
-            ${pageVersions.map(id => {
-              const file = ui.files.find(item => item.id === id);
-              const label = id === asset?.id ? "当前图片" : ready && id === ppt.boards[ppt.active] ? "本页分镜" : "历史版本";
-              const time = file.created ? new Date(file.created * 1000).toLocaleString("zh-CN", {month:"2-digit", day:"2-digit", hour:"2-digit", minute:"2-digit", second:"2-digit"}) : "";
-              return `<option value="${esc(id)}" ${id === asset?.id ? "selected" : ""}>${esc([label, file.name, time].filter(Boolean).join(" · "))}</option>`;
-            }).join("")}
-          </select>
-        </label>
-        <div class="row">${button("从素材库选择", "ppt-use-asset", "", "secondary", submitLocked)}
-          ${button("上传替换图片", "ppt-upload-page", "", "secondary", submitLocked)}</div>
-      </div>
-      <div class="slide-grid">${thumbnails}</div></div>
-      <aside class="card stack ppt-page-options"><h3>第 ${ppt.active + 1} 页 · ${esc(plan[ppt.active].title)}</h3>
-        ${asset?.width ? `<p class="meta">当前图片 ${asset.width} × ${asset.height} px</p>` : ""}
-        ${busy ? scopeStatus("ppt") : ""}
-        <button type="button" class="btn btn-secondary" data-open-media="slide:${ppt.active}" ${asset ? "" : "disabled"}>放大查看本页</button>
-        ${!ready ? `<p class="meta">已有 ${boardCount} / ${plan.length} 张分镜图</p>
-          ${!asset ? button("生成本页分镜图", "ppt-board-redo", "", "secondary", locked) : ""}
-          ${!complete ? button("生成缺失分镜图", "ppt-board", "", "primary", locked) : ""}
-          ${button("确认分镜，进入成稿与导出", "ppt-use-boards", "", "primary", complete ? locked : "disabled")}` : `<div class="ppt-export-options stack">
-          ${imageComplete ? button("导出原图 PPTX", "ppt-export", "image", "primary", ui.pptExport ? "disabled" : locked) +
-            button("提取图片文字导出 PPTX", "ppt-export", "editable", "secondary", ui.pptExport ? "disabled" : locked) +
-            `<details><summary>按大纲另存为简单排版</summary><p class="meta">用大纲的文字重新排版为可编辑对象。</p>
-            ${button("另存原生可编辑 PPTX", "ppt-export-native", "", "secondary", ui.pptExport ? "disabled" : locked)}</details>`
-            : button("补齐缺失成稿", "ppt-final", "", "primary", locked)}
-          ${pptExportStatus(ppt)}</div>`}
-        <details class="ppt-image-route"><summary>本页图片的修改与重出</summary><div class="stack">
-        <label class="field">用一句话描述本页修改<textarea class="textarea" data-field="ppt-change" data-ai-send="ppt-ai-revise" maxlength="1000" ${submitLocked} placeholder="例如联网核实本页数据，或只调整配色并保留节点">${esc(edit.change ?? "")}</textarea></label>
-        ${button(pending.get("ppt") === "revise-slide" ? "AI 正在修改…" : "请 AI 优化本页提示词", "ppt-ai-revise", "", "secondary", submitLocked + " " + aiSendShortcut)}
-        ${pptStreamPreview()}
-        <p class="meta">AI 只整理本页提示词，按实际 Token 结算。确认重出后才生成图片。</p>
-        ${edit.suggestion ? `<label class="field">AI 建议（可编辑）<textarea class="textarea" data-field="ppt-suggestion" maxlength="4500">${esc(edit.suggestion)}</textarea></label>
-        ${button("采用建议", "ppt-apply-prompt", "", "secondary", submitLocked)}` : ""}
-        ${edit.webSearch ? workspaceCommercial.searchSources(edit.webSearch, "ppt-slide-" + ppt.active) : ""}
-        <details><summary>查看本页生图提示词及补充要求</summary>
-          <p class="ppt-prompt-preview meta">${esc(pptImagePrompt(ppt, ppt.active, {}, false))}</p>
-          <textarea class="textarea" aria-label="补充本页生图提示词" data-field="ppt-prompt" maxlength="4500" ${submitLocked}>${esc(edit.prompt || "")}</textarea></details>
-        ${modelSelect("ppt-model", "image", "generate", ppt.model)}
-        ${pptResolutionControl(ppt)}
-        ${button("按所选分辨率重出本页", ready ? "ppt-redo" : "ppt-board-redo", "", "primary", submitLocked)}
-        ${ready ? `
-          <div class="ppt-export-options stack">
-            <label><input type="checkbox" data-field="ppt-preserve-image" ${edit.preserveImage === true ? "checked" : ""} ${ui.pptExport ? "disabled" : locked}> 本页只保留原图</label>
-            ${button(`补充或校对本页文字${ppt.textboxes[ppt.active]?.length ? "（" + ppt.textboxes[ppt.active].length + "）" : ""}`, "ppt-mark-text", "", "secondary", asset && !ui.pptExport ? locked : "disabled")}
-          </div>`
-          : ""}
-      </div></details></aside></div>`;
-  }
-  const project = workspaceProjects.label();
-  const sessions = pptSessionList();
-  const toolbar = `<div class="row-between ppt-session-toolbar">
-    <div class="row steps" aria-label="PPT 进度">${steps}</div>
-    <div class="row">
-      ${sessions.length ? `<select class="input" aria-label="切换 PPT 历史对话" data-field="ppt-chat-history" ${sessionLocked}>
-        <option value="">历史对话</option>${sessions.map(({id, title}) => `<option value="${esc(id)}">${esc(title.slice(0, 36))}</option>`).join("")}</select>` : ""}
-      ${button("＋ 新对话", "ppt-new-chat", "", "secondary", sessionLocked)}
-    </div></div>`;
-  return page("PPT 工作台", toolbar + body, "ppt-editor",
-    `<a href="#projects">PPT 项目</a>${project ? " / " + esc(project) : ""}${
-      state.activeProjectId ? " " + button("退出项目", "p-exit", "", "ghost") : ""}`);
+function pptSourceReport(warnings) {
+  return warnings.length ? `<details class="ppt-source-report" open><summary>本轮大纲与资料读取情况</summary><ul>${warnings.map(note => `<li>${esc(note)}</li>`).join("")}</ul></details>` : "";
 }
 
-function normalizePptDraft(ppt) {
-  for (const key of ["outline", "boards", "pages", "discussion", "sourceWarnings", "tracked"]) {
-    if (!Array.isArray(ppt[key])) ppt[key] = [];
-  }
-  for (const key of ["history", "boardHistory", "pageEdits", "textboxes"]) {
-    if (!ppt[key] || typeof ppt[key] !== "object" || Array.isArray(ppt[key])) ppt[key] = {};
-  }
-  if (!ppt.outline.length || !ppt.outline.every(item => Array.isArray(item) && typeof item[0] === "string")) {
-    ppt.stage = ppt.maxStage = ppt.active = 0;
-    return;
-  }
-  if (![0, 1, 2, 3].includes(ppt.stage)) ppt.stage = 0;
-  if (![0, 1, 2, 3].includes(ppt.maxStage)) ppt.maxStage = ppt.stage;
+function pptView() {
+
+  const ppt = state.ppt;
+
+  normalizePptDraft(ppt);
+
   const plan = pptPlan(ppt);
-  // Recover drafts advanced by the earlier outline-only preview.
-  if (ppt.maxStage === 3 && !plan.every((_, index) => Boolean(ppt.pages[index]))) {
-    ppt.maxStage = 2;
-    if (ppt.stage > 2) ppt.stage = 2;
+
+  const busy = pending.has("ppt") || scopeInProgress("ppt");
+
+  const locked = busy ? "disabled" : "";
+
+  const submitLocked = pending.has("ppt") ? "disabled" : "";
+
+  const sessionLocked = pending.has("ppt") || ui.uploading ? "disabled" : "";
+
+  const steps = ["需求沟通", "确认大纲", "分镜与画布", "成稿与导出"].map((label, index) => index !== ppt.stage && index <= ppt.maxStage
+
+    ? button(label, "ppt-step", index, "ghost")
+
+    : `<span ${index === ppt.stage ? 'aria-current="step"' : ""}>${label}</span>`).join("");
+
+  const briefDirtyMarkup = () => ppt.briefDirty && ppt.outline.length ? `<div class="ppt-dirty-banner" role="status">
+    <div><strong>需求或资料已变更，尚未同步到大纲</strong><span class="meta">已生成的大纲与页图均已保留，可重新生成大纲或继续编辑现有作品。</span></div>
+    <div class="row">${button("重新生成大纲", "ppt-outline", "", "primary", locked)}${ppt.stage === 0 ? button("切回已有大纲", "ppt-step", "1", "secondary", locked) : ""}${button("忽略提示", "ppt-dismiss-brief-dirty", "", "ghost")}</div>
+  </div>` : "";
+  const briefDirtyBanner = `<div data-ppt-brief-dirty-slot>${briefDirtyMarkup()}</div>`;
+
+  let body;
+
+  if (ppt.stage === 0) {
+
+    const files = pptSlots.filter(key => ui.file[key]);
+
+    const canGenerateOutline = Boolean(ppt.brief.trim() || files.length || ppt.discussion.length);
+
+    body = `<div class="work-grid ppt-intake-grid"><div class="card stack ppt-intake"><h2>描述汇报主题或上传资料</h2>
+
+      ${briefDirtyBanner}
+      ${ppt.discussion.length ? "" : workspaceCommercial.memoryNotice("ppt", ppt)}
+
+      <label class="field">汇报内容<textarea class="textarea" data-field="ppt-brief" ${ppt.discussion.length ? "" : 'data-ai-send="ppt-discuss"'} maxlength="6000" ${locked} placeholder="描述主题、听众和汇报目标（也可直接上传资料后一键生成大纲）。">${esc(ppt.brief)}</textarea></label>
+
+      <div class="stack upload-zone" data-drop-target="ppt"><div class="row">${button("添加资料", "file", "ppt", "secondary", files.length === pptSlots.length ? "disabled" : locked)}<span class="meta">${files.length} / ${pptSlots.length} 份</span>${button("使用项目汇报示例", "ppt-sample", "", "ghost", locked)}</div>
+
+      <p class="meta">支持拖入或多选 PDF、Word、Excel、PPTX、图片和文本（按所选模型上下文窗口动态读取）。单份最多 12 MB。</p>
+
+      ${files.length ? `<div class="ppt-source-list" aria-label="已添加资料">${files.map(key => `<div class="row">${ui.file[key].url ? uploadArtwork(ui.file[key], "upload:" + key, true, "upload-thumb") : ""}<span>${esc(ui.file[key].name)}</span>${button("移除附件", "detach-file", key, "ghost", locked)}</div>`).join("")}</div>` : ""}
+
+      ${files.some(key => /\.pptx$/i.test(ui.file[key].name)) ? `<label class="field">参考模板（选填）
+
+        <select class="input" data-field="ppt-template-asset" ${locked}><option value="">仅作为内容资料</option>
+
+          ${files.filter(key => /\.pptx$/i.test(ui.file[key].name)).map(key => `<option value="${esc(ui.file[key].id)}" ${ppt.templateAssetId === ui.file[key].id ? "selected" : ""}>${esc(ui.file[key].name)}</option>`).join("")}
+
+        </select></label>` : ""}</div>
+
+      ${pptSourceReport(ppt.sourceWarnings)}
+
+      ${ppt.discussion.length ? `<div class="ppt-discussion" aria-label="需求沟通记录">${ppt.discussion.map((turn, index) =>
+
+        `<p class="ppt-turn"><b>你</b>${esc(turn?.question)}</p><article class="ppt-turn"><b>AI</b>${pptReplyText(turn?.reply)}${turn?.webSearch ? workspaceCommercial.searchSources(turn.webSearch, "ppt-turn-" + index, index === ppt.discussion.length - 1) : ""}</article>`).join("")}</div>
+
+        ${workspaceCommercial.memoryNotice("ppt", ppt)}
+        <label class="field">继续补充<textarea class="textarea" data-field="ppt-discussion" data-ai-send="ppt-discuss" maxlength="3000" ${locked} placeholder="回答 AI 的问题，或补充新的要求">${esc(ppt.discussionDraft)}</textarea></label>` : ""}
+
+      ${pptStreamPreview()}
+
+      <div class="row ppt-intake-actions">
+
+        ${button(pending.get("ppt") === "outline" ? "正在生成大纲…" : "一键直接生成大纲", "ppt-outline", "", "primary", canGenerateOutline ? locked : "disabled")}
+
+        ${button(pending.get("ppt") === "discuss" ? "正在沟通…" : ppt.discussion.length ? "发送补充给 AI" : "先和 AI 深度沟通 / 调研", "ppt-discuss", "", "secondary", locked + " " + aiSendShortcut)}
+
+      </div>
+
+      <p class="meta">可直接一键生成大纲，也可先和 AI 深度沟通或联网调研。按语言模型实际 Token 结算，解析失败不扣积分。</p></div>
+
+      <aside class="card stack ppt-intake-options">
+
+      <details class="ppt-requirements"><summary>补充汇报要求（选填）</summary><div class="stack">
+
+        <p class="meta">已有明确要求可在这里补充，也可以直接在对话中说明。</p>
+
+        <label class="field">听众<input class="input" data-field="ppt-requirement-audience" maxlength="160" value="${esc(ppt.requirements?.audience || '')}" placeholder="例如部门负责人、业务新同事" ${locked}></label>
+
+        <label class="field">希望听众采取的行动<input class="input" data-field="ppt-requirement-goal" maxlength="300" value="${esc(ppt.requirements?.goal || '')}" placeholder="例如批准试点预算、掌握操作流程" ${locked}></label>
+
+        <div class="ppt-requirements-numbers"><label class="field">时长（分钟）<input class="input" type="number" min="1" max="240" data-field="ppt-requirement-duration" value="${esc(ppt.requirements?.duration || '')}" ${locked}></label>
+
+        <label class="field">期望页数<input class="input" type="number" min="1" max="24" data-field="ppt-requirement-pageCount" value="${esc(ppt.requirements?.pageCount || '')}" ${locked}></label></div>
+
+        <label class="field">必须保留的事实与限制<textarea class="textarea" data-field="ppt-requirement-mustInclude" maxlength="1200" placeholder="关键数据、来源、必须覆盖的内容或不应出现的信息" ${locked}>${esc(ppt.requirements?.mustInclude || '')}</textarea></label>
+
+      </div></details>
+
+      <label class="field">详细程度<select class="input" data-field="ppt-level">${["简报","标准","详细"].map(value => `<option ${ppt.level === value ? "selected" : ""}>${value}</option>`).join("")}</select></label>
+
+      ${workspacePptTemplates.summary(ppt.style, locked)}
+
+      ${button("已有内容，手动整理大纲", "ppt-manual-outline", "", "secondary", locked)}
+
+      <p class="meta">已有大纲可以直接填写，确认后进入分镜出图。</p>
+
+      ${modelSelect("ppt-language-model", "chat", "text", ppt.languageModel, "语言模型")}
+
+      <label class="field">联网搜索<select class="input" data-field="ppt-search-mode" ${locked}>
+
+        <option value="auto" ${ppt.searchMode !== "off" ? "selected" : ""}>自动判断</option>
+
+        <option value="off" ${ppt.searchMode === "off" ? "selected" : ""}>关闭联网</option>
+
+      </select></label>
+
+      <p class="meta">发送后，AI 根据本轮消息和上下文决定是否查找公开资料。可在回复中展开来源。</p></aside></div>`;
+
+  } else if (ppt.stage === 1) {
+
+    const hasBoards = ppt.boards.some(Boolean);
+
+    const boardLabel = hasBoards ? "补齐全部剩余页" : "生成全部分镜图";
+
+    const proposalRows = pptProposalRows(ppt);
+
+    const preview = proposalRows.length > 0;
+
+    const planned = preview ? pptPlan({...ppt, outline: ppt.refineProposal.outline}) : plan;
+
+    const pageLocked = preview ? "disabled" : locked;
+
+    const textLocked = preview ? "readonly" : locked;
+
+    const scopedPage = ui.pptRefineTarget?.ppt === ppt ? ui.pptRefineTarget.page : null;
+
+    const refineStatus = ui.pptRefineStatus?.ppt === ppt ? ui.pptRefineStatus.message : "";
+
+    const turns = (ppt.refineTurns || []).map((turn, index) => ({turn, index}))
+
+      .filter(({turn}) => (turn.page ?? null) === scopedPage);
+
+    const outlineRows = preview ? proposalRows : ppt.outline.map((slide, index) => ({slide, index, change: ""}));
+
+    const collapsedSet = ui.pptOutlineCollapsed instanceof Set ? ui.pptOutlineCollapsed : (ui.pptOutlineCollapsed = new Set());
+
+    const allCollapsed = outlineRows.length > 0 && outlineRows.every(({index}) => collapsedSet.has(index));
+
+    body = `<div class="work-grid ppt-outline-grid"><div class="card stack"><div class="row-between"><div><h2>逐页确认大纲</h2><p class="meta">共 ${planned.length} 页 · 支持拖拽排序、折叠预览，修改文案不会销毁已生成页图</p></div>
+
+      <div class="row">
+
+        ${button(allCollapsed ? "全部展开" : "全部折叠", "ppt-outline-toggle-all", "", "ghost")}
+
+        ${button("进入画布预览", "ppt-review-outline", "", "secondary", pageLocked)}
+
+        ${!hasBoards && planned.length >= 2 ? button("先试出封面+1页定调", "ppt-board-pilot", "", "accent-outline", pageLocked) : ""}
+
+        ${button(boardLabel, "ppt-board", "", "primary", pageLocked)}</div></div>
+
+      ${briefDirtyBanner}
+
+      ${pptExportChoices(plan.filter((_, index) => pptDisplayedImage(ppt, index)).length, plan.length, pageLocked)}
+
+      ${live.imageSubmissions.has("ppt") ? activeJobProgress("正在提交分镜任务", live.imageSubmissions.get("ppt")) : ""}
+
+      <button type="button" class="btn btn-secondary ppt-refine-jump" data-action="ppt-jump-refine">对照大纲与 AI 沟通 ↓</button>
+
+      <div class="row">
+
+        ${ppt.outlineOptions ? "" : `
+
+        <label class="row"><input type="checkbox" data-field="ppt-agenda" ${(ppt.agenda ?? ppt.structure) ? "checked" : ""} ${pageLocked}> 添加目录页</label>
+
+        <label class="row"><input type="checkbox" data-field="ppt-structure" ${ppt.structure ? "checked" : ""} ${pageLocked}> 添加编号章节页</label>`}
+
+        <label class="row" title="用于后续生成及原生导出。已生成的图片需重出本页才会改变。"><input type="checkbox" data-field="ppt-citations" ${ppt.showCitations ? "checked" : ""} ${pageLocked}> 在投影片显示参考来源</label>
+
+      </div>
+
+      ${ppt.structure || ppt.agenda ? `<details open><summary>预定页序（${planned.length} 页）</summary><ol class="ppt-plan-order">${planned.map(page => `<li><span class="meta">${esc(pptLayouts[page.layout])}</span> ${esc(page.number ? page.number + "  " : "")}${esc(page.title)}</li>`).join("")}</ol></details>` : ""}
+
+      ${ppt.structure ? '<p class="meta">需要自定分组时，在某页填入章节标题。留空时按已有章节页分组，或自动均分为最多四章。</p>' : ""}
+
+      <div class="ppt-outline-list stack" data-ppt-outline-list>
+
+      ${outlineRows.map(({slide, index, change}) => {
+
+        const {title, detail, layout, chapter, keyTakeaway, visualPlan} = pptOutlinePage(slide, index);
+
+        const autoAgenda = ppt.outlineOptions && layout === "agenda";
+
+        const page = (change === "删除" ? plan : planned)[index];
+
+        const planIndex = plan.findIndex(item => item.source === index);
+
+        const isStale = !preview && planIndex >= 0 && Boolean(ppt.stalePages?.[planIndex]);
+
+        const hasImg = !preview && planIndex >= 0 && Boolean(pptDisplayedImage(ppt, planIndex));
+
+        const collapsed = !preview && collapsedSet.has(index);
+
+        const resolvedLayout = layout || (index === 0 ? "cover" : "points");
+
+        return `<div class="stack ppt-outline-page ppt-outline-card${collapsed ? " is-collapsed" : ""}" data-outline-index="${index}" ${preview ? "" : 'draggable="true"'} ${change ? "data-ppt-outline-change" : ""}>
+
+      ${change ? `<strong class="meta">待${change} · ${change === "删除" ? "原" : ""}第 ${index + 1} 页</strong>` : ""}
+
+      <div class="row-between ppt-outline-card-head">
+
+        <div class="row ppt-outline-card-main">
+
+          ${preview ? "" : '<span class="ppt-drag-handle" title="拖拽调整页序" aria-hidden="true">⋮⋮</span>'}
+
+          <label class="outline-line"><span class="num">${index + 1}</span><input class="input" aria-label="第 ${index + 1} 页标题" data-field="ppt-title" data-index="${index}" maxlength="120" value="${esc(title)}" ${textLocked}></label>
+
+        </div>
+
+        <div class="row ppt-outline-card-ops">
+
+          <span class="tag">${esc(pptLayouts[resolvedLayout] || "要点")}</span>
+
+          <span data-ppt-card-badge="${index}">${isStale ? '<span class="ppt-stale-badge">大纲已更新 · 建议重出</span>' : hasImg ? '<span class="ppt-ready-badge">已有页图</span>' : ""}</span>
+
+          ${preview ? "" : `
+
+            ${button(collapsed ? "展开" : "收起", "ppt-outline-toggle", index, "ghost")}
+
+            ${!autoAgenda ? button("AI 改本页", "ppt-refine-page", index + 1, "secondary", pageLocked) : ""}
+
+            ${button("↑", "ppt-outline-up", index, "ghost", index === 0 ? "disabled" : pageLocked + ' title="上移"')}
+
+            ${button("↓", "ppt-outline-down", index, "ghost", index === outlineRows.length - 1 ? "disabled" : pageLocked + ' title="下移"')}
+
+            ${button("＋", "ppt-outline-add", index, "ghost", outlineRows.length >= 60 ? "disabled" : pageLocked + ' title="下方插入新页"')}
+
+            ${button("复制", "ppt-outline-dup", index, "ghost", outlineRows.length >= 60 ? "disabled" : pageLocked)}
+
+            ${button("×", "ppt-outline-del", index, "ghost", outlineRows.length <= 1 ? "disabled" : pageLocked + ' title="删除此页"')}
+
+          `}
+
+        </div>
+
+      </div>
+
+      ${collapsed ? `<p class="meta ppt-outline-snippet">${esc((autoAgenda ? page?.detail : detail || "（无正文要点）").slice(0, 120))}</p>` : `
+
+      ${autoAgenda ? '<p class="meta">目录随下方章节或正文页更新。</p>' : ""}
+
+      <textarea class="textarea" aria-label="第 ${index + 1} 页内容" data-field="ppt-detail" data-index="${index}" maxlength="2000" ${autoAgenda ? "readonly" : textLocked}>${esc(autoAgenda ? page?.detail : detail)}</textarea>
+
+      <div class="row ppt-outline-card-meta">
+
+        <label class="field">第 ${index + 1} 页版式<select class="input" data-field="ppt-layout" data-index="${index}" ${pageLocked}>${pptLayoutOptions(resolvedLayout)}</select></label>
+
+        ${ppt.structure || (ppt.outlineOptions?.agenda && !planned.some(row => row.layout === "section") && !["agenda", "cover", "closing"].includes(layout)) ? `<label class="field">从本页开启新章节（选填）<input class="input" data-field="ppt-chapter" data-index="${index}" maxlength="60" value="${esc(chapter || "")}" ${pageLocked}></label>` : ""}
+
+      </div>
+      <details class="ppt-planning-editor"><summary>核心逻辑图规划${visualPlan?.diagramType ? ` · ${esc(visualPlan.diagramType)}` : ""}</summary>
+        ${pptPlanEditor({keyTakeaway, visualPlan}, {index, locked: pageLocked})}
+      </details>`}</div>`;
+
+      }).join("")}
+
+      </div>
+
+      <div class="row">${!hasBoards && planned.length >= 2 ? button("先试出封面 + 1 页内页定调", "ppt-board-pilot", "", "accent-outline", pageLocked) : ""}${button(boardLabel, "ppt-board", "", "primary", pageLocked)}</div></div>
+
+      <aside class="card stack ppt-outline-tools">
+
+      <section class="stack" aria-label="分镜生成设置">
+
+        ${workspacePptTemplates.summary(ppt.style, locked, "更换模板")}
+
+        ${modelSelect("ppt-model", "image", "generate", ppt.model)}
+
+        ${pptResolutionControl(ppt)}
+
+      </section>
+
+      <section id="ppt-outline-assistant" class="ppt-outline-assistant stack"><h3>对照大纲与 AI 沟通</h3>
+      ${pptSourceReport(ppt.sourceWarnings)}
+
+      <div class="row-between"><strong>${scopedPage ? `第 ${scopedPage} 页 · ${esc(ppt.outline[scopedPage - 1]?.[0])}` : "整稿沟通"}</strong>
+
+        ${scopedPage ? button("切换到整稿", "ppt-refine-page", "", "secondary", locked) : '<span class="meta">页码按左侧大纲</span>'}</div>
+
+      ${turns.length ? `<div class="ppt-discussion" aria-label="大纲修改对话">${turns.map(({turn,index}) => `<p class="ppt-turn"><b>你</b>${esc(turn.question)}</p><article class="ppt-turn"><b>AI</b>${pptReplyText(turn.reply)}
+
+        ${turn.slide ? `<div class="ppt-proposal-pages"><strong>标题 · ${esc(turn.slide[0])}</strong><p>正文 · ${esc(turn.slide[1] || "留空")}</p></div>` : ""}
+
+        ${turn.webSearch ? workspaceCommercial.searchSources(turn.webSearch, "ppt-refine-" + index) : ""}</article>`).join("")}</div>` : ""}
+
+      ${workspaceCommercial.memoryNotice("ppt", ppt)}
+      <label class="field">修改要求<textarea class="textarea" data-field="ppt-refine" data-ai-send="ppt-refine-discuss" maxlength="3000" ${locked} placeholder="${scopedPage ? "例如：把本页改成一句简短的结束语。" : "例如：精简第 3 页，在第 8 页后插入一页案例。"}">${esc(scopedPage ? ui.pptRefineTarget.draft || "" : ppt.refineDraft || "")}</textarea></label>
+
+      ${modelSelect("ppt-language-model", "chat", "text", ppt.languageModel, "语言模型")}
+
+      <div class="row ppt-refine-actions">${button(pending.get("ppt") === "refine-page" ? "正在修改本页…" : pending.get("ppt") === "discuss" ? "AI 回复中…" : "发送给 AI", "ppt-refine-discuss", "", turns.length && !scopedPage ? "accent-outline" : "primary", locked + " " + aiSendShortcut)}${scopedPage ? "" : button(pending.get("ppt") === "outline" ? "正在生成调整稿…" : "生成调整稿", "ppt-refine-generate", "", turns.length ? "primary" : "accent-outline", locked)}</div>
+
+      <p class="meta">${scopedPage ? "AI 给出可用改稿后，左侧直接预览。确认应用后保存。" : "可先讨论，也可直接生成调整稿。确认应用后保存。"} 按模型实际用量计费。</p>${pptStreamPreview()}
+
+      ${refineStatus ? `<p class="notice" role="status" tabindex="-1" data-ppt-refine-status>${esc(refineStatus)}</p>` : ""}
+
+      ${preview ? `<div class="stack ppt-refine-result" tabindex="-1" data-ppt-refine-result><strong role="status">调整稿已就绪 · ${proposalRows.filter(row => row.change).length} 处改动</strong>
+
+        <div class="row ppt-refine-actions">${button("应用调整稿", "ppt-refine-apply", "", "primary", locked)}${button("放弃调整稿", "ppt-refine-discard", "", "ghost", locked)}</div>
+
+        <details open><summary>查看改动（应用后共 ${ppt.refineProposal.outline.length} 页）</summary><div class="ppt-proposal-pages">${pptProposalPreview(proposalRows)}</div></details></div>` : ""}
+
+      ${ppt.outlineWebSearch ? workspaceCommercial.searchSources(ppt.outlineWebSearch, "ppt-outline", true) : ""}
+
+      ${pptExportStatus(ppt)}
+
+      ${button("手动重新整理大纲", "ppt-manual-outline", "", "ghost", locked)}</section></aside></div>`;
+
+  } else {
+
+    const ready = ppt.stage === 3;
+
+    const editLocked = canEditStoryboard(ppt) ? "" : "disabled";
+
+    const slideAssetId = index => pptDisplayedImage(ppt, index);
+
+    const asset = ui.files.find(file => file.id === slideAssetId(ppt.active));
+
+    const edit = ppt.pageEdits?.[ppt.active] || {};
+
+    const versions = (ready ? ppt.history : ppt.boardHistory)?.[ppt.active] || [];
+
+    const pageVersions = [...new Set([asset?.id, ...(Array.isArray(versions) ? [...versions].reverse() : []),
+
+      ready ? ppt.boards[ppt.active] : null])].filter(visualExists);
+
+    const currentJob = pptSlideJob(ppt.active, asset?.id);
+
+    const pageJobMessage = pptPageJobMessage(ppt.active, asset?.id);
+
+    const boardCount = plan.filter((_, index) => visualExists(ppt.boards[index])).length;
+
+    const readyCount = plan.filter((_, index) => visualExists(slideAssetId(index))).length;
+
+    const failedIndices = plan.map((_, index) => index).filter(index => {
+
+      const id = slideAssetId(index);
+
+      const job = pptSlideJob(index, id);
+
+      return job && (job.status === "failed" || job.status === "unknown") && !visualExists(id);
+
+    });
+
+    const complete = boardCount === plan.length;
+
+    const activePage = plan[ppt.active];
+
+    const isStale = pptPageImageStale(ppt, ppt.active, asset?.id);
+
+    const cinemaMode = ui.pptViewMode === "cinema";
+
+    const anchorId = ppt.useStyleAnchor === false ? "" : (visualExists(ppt.styleAnchorId) ? ppt.styleAnchorId : (visualExists(slideAssetId(0)) ? slideAssetId(0) : ""));
+
+    const thumbnails = plan.map(({title, layout}, index) => {
+
+      const id = slideAssetId(index);
+
+      const job = pptSlideJob(index, id);
+
+      const stateClass = pptPageImageStale(ppt, index, id) ? "is-stale" : job && activeJob(job) ? "is-running" : job && (job.status === "failed" || job.status === "unknown") && !visualExists(id) ? "is-failed" : visualExists(id) ? "is-ready" : "";
+
+      return `<button class="slide-tile ${stateClass}" type="button" data-action="ppt-slide" data-value="${index}" aria-pressed="${active(ppt.active === index)}" title="${esc(title)}" aria-label="第 ${index + 1} 页 · ${esc(title)}">${slide(index, false, true)}<span class="slide-tile-meta"><span class="num">${String(index + 1).padStart(2, "0")}</span><span class="slide-tile-title">${esc(title)}</span><span class="slide-status-dot" aria-hidden="true"></span></span></button>`;
+
+    }).join("");
+
+    const cinemaCards = cinemaMode ? `<div class="ppt-cinema-stage" tabindex="-1" aria-label="3D 影院画廊">${plan.map(({title, layout}, index) => {
+      const offset = index - ppt.active;
+      if (Math.abs(offset) > 3) return "";
+      const id = slideAssetId(index);
+      const file = ui.files.find(item => item.id === id);
+      return `<button type="button" class="ppt-cinema-card${offset === 0 ? " is-active" : ""}" data-action="ppt-slide" data-value="${index}" style="--offset:${offset}" aria-label="切换到第 ${index + 1} 页 · ${esc(title)}">
+        <div class="ppt-cinema-face">${file ? `<img src="${esc(uploadDescriptor(file).url)}" alt="${esc(title)}" draggable="false">` : `<div class="ppt-cinema-placeholder"><span class="num">${String(index + 1).padStart(2, "0")}</span><strong>${esc(title)}</strong><small>${esc(pptLayouts[layout] || "要点")}</small></div>`}</div>
+        <span class="ppt-cinema-label">第 ${index + 1} 页 · ${esc(title)}</span>
+      </button>`;
+    }).join("")}
+      <button type="button" class="btn btn-secondary ppt-cinema-nav is-prev" data-action="ppt-slide-step" data-value="-1" aria-label="上一页" ${ppt.active === 0 ? "disabled" : ""}>‹</button>
+      <button type="button" class="btn btn-secondary ppt-cinema-nav is-next" data-action="ppt-slide-step" data-value="1" aria-label="下一页" ${ppt.active >= plan.length - 1 ? "disabled" : ""}>›</button>
+    </div>` : "";
+
+    body = `<div class="ppt-studio-shell">
+
+      <aside class="card ppt-deck-rail" aria-label="页面缩略图导航">
+
+        <div class="row-between ppt-deck-rail-head"><strong>幻灯片 <span class="num">${readyCount}/${plan.length}</span></strong>
+
+          ${!ready ? button("＋", "ppt-add-page", "", "secondary", (plan.length >= 60 ? "disabled" : editLocked) + ' title="添加页面"') : ""}</div>
+
+        <div class="ppt-slide-rail" role="group" aria-label="页面缩略图">${thumbnails}</div>
+
+      </aside>
+
+      <div class="card stack ppt-review">
+
+        <div class="row-between ppt-canvas-bar">
+
+          <div class="row">
+
+            <h2>${ready ? "成稿画布" : "分镜画布"}</h2>
+
+            <div class="ppt-view-switch" role="group" aria-label="预览模式">
+
+              ${button("标准编辑", "ppt-view-mode", "standard", "ghost", `aria-pressed="${active(!cinemaMode)}"`)}
+
+              ${button("3D 影院", "ppt-view-mode", "cinema", "ghost", `aria-pressed="${active(cinemaMode)}"`)}
+
+            </div>
+
+          </div>
+
+          <div class="row ppt-canvas-quick-actions" role="group" aria-label="高频画布工具">
+
+            ${button("全屏放映", "ppt-present", "", "secondary", readyCount ? "" : "disabled")}
+
+            ${button("3D 样机", "open-mockup-slide", String(ppt.active), "secondary", asset ? "" : "disabled")}
+
+            ${button("重出本页", ready ? "ppt-redo" : "ppt-board-redo", "", "accent-outline", submitLocked)}
+
+            ${!ready ? button("编辑页", "ppt-edit-page", "", "ghost", editLocked) + button("删页", "ppt-remove-page", "", "ghost", plan.length <= 1 ? "disabled" : editLocked) : ""}
+
+          </div>
+
+        </div>
+
+        ${isStale ? `<div class="ppt-stale-banner" role="status"><span>本页的大纲或图示规划已更新，当前显示上次生成的图片。</span>${button("按最新规划重出本页", ready ? "ppt-redo" : "ppt-board-redo", "", "primary", submitLocked)}</div>` : ""}
+
+        ${currentJob && (currentJob.status === "failed" || currentJob.status === "unknown") && !asset ? `<div class="ppt-failed-banner" role="status"><span>第 ${ppt.active + 1} 页生成未完成：${esc(currentJob.error || "请重试本页")}</span>${button("一键重试本页", ready ? "ppt-redo" : "ppt-board-redo", "", "primary", submitLocked)}</div>` : ""}
+
+        ${cinemaMode ? cinemaCards : `<div class="ppt-preview" tabindex="-1" aria-label="幻灯片预览">
+
+          <div class="slide-large">${slide(ppt.active, true)}</div>
+
+          ${button("‹", "ppt-slide-step", "-1", "secondary", 'aria-label="上一页" ' + (ppt.active === 0 ? "disabled" : ""))}
+
+          ${button("›", "ppt-slide-step", "1", "secondary", 'aria-label="下一页" ' + (ppt.active >= plan.length - 1 ? "disabled" : ""))}
+
+        </div>`}
+
+        <div class="row-between ppt-preview-caption">
+
+          <span class="meta">第 <span class="num">${ppt.active + 1} / ${plan.length}</span> 页 · ${esc(pptLayouts[activePage.layout] || "要点")} · ${esc(activePage.title)}</span>
+
+          <div class="row">
+
+            ${asset ? `<button type="button" class="btn btn-ghost" data-open-media="slide:${ppt.active}">放大查看</button>` : '<span class="meta">本页尚无图片</span>'}
+
+          </div>
+
+        </div>
+
+        <div class="ppt-page-job-notice" data-ppt-page-status="${ppt.active}" data-asset="${esc(asset?.id || "")}" role="status"${pageJobMessage ? "" : " hidden"}>${pageJobMessage}</div>
+
+        <div class="ppt-page-image-controls">
+
+          <label class="field">本页使用的图片
+
+            <select class="input" data-field="ppt-page-image" ${pageVersions.length ? submitLocked : "disabled"}>
+
+              ${asset ? "" : '<option value="" selected disabled>暂无页图</option>'}
+
+              ${pageVersions.map(id => {
+
+                const file = ui.files.find(item => item.id === id);
+
+                const label = id === asset?.id ? "当前图片" : ready && id === ppt.boards[ppt.active] ? "本页分镜" : "历史版本";
+
+                const time = file.created ? new Date(file.created * 1000).toLocaleString("zh-CN", {month:"2-digit", day:"2-digit", hour:"2-digit", minute:"2-digit", second:"2-digit"}) : "";
+
+                return `<option value="${esc(id)}" ${id === asset?.id ? "selected" : ""}>${esc([label, pptPageImageStale(ppt, ppt.active, id) ? "旧规划" : "", file.name, time].filter(Boolean).join(" · "))}</option>`;
+
+              }).join("")}
+
+            </select>
+
+          </label>
+
+          <div class="row">${button("从素材库选择", "ppt-use-asset", "", "secondary", submitLocked)}
+
+            ${button("上传替换图片", "ppt-upload-page", "", "secondary", submitLocked)}</div>
+
+        </div>
+
+      </div>
+
+      <aside class="card stack ppt-page-options">
+
+        <div><h3>第 ${ppt.active + 1} 页 · ${esc(activePage.title)}</h3>
+
+          ${asset?.width ? `<p class="meta">当前图片 <span class="num">${asset.width} × ${asset.height}</span> px</p>` : ""}</div>
+
+        ${busy ? scopeStatus("ppt") : ""}
+
+        <div class="stack ppt-batch-actions">
+
+          <p class="meta">出图进度：<strong class="num">${readyCount} / ${plan.length}</strong> 页${failedIndices.length ? ` · <span class="ppt-fail-count">${failedIndices.length} 页失败</span>` : ""}</p>
+
+          ${failedIndices.length ? button(`一键重试 ${failedIndices.length} 页失败任务`, "ppt-retry-failed", "", "primary", locked) : ""}
+
+          ${!ready && readyCount === 0 && plan.length >= 2 ? button("先试出封面 + 1 页内页定调", "ppt-board-pilot", "", "accent-outline", locked) : ""}
+
+          ${!ready && !asset ? button("生成本页分镜图", "ppt-board-redo", "", "secondary", locked) : ""}
+
+          ${!ready && !complete ? button(`生成剩余 ${plan.length - boardCount} 页分镜图`, "ppt-board", "", "primary", locked) : ""}
+
+          ${!ready && complete ? button("确认全部分镜，进入成稿与导出", "ppt-use-boards", "", "primary", locked) : ""}
+
+          ${ready && readyCount < plan.length ? button("补齐缺失成稿", "ppt-final", "", "primary", locked) : ""}
+
+        </div>
+
+        <div class="stack ppt-anchor-card">
+
+          <div class="row-between"><strong>视觉风格锚点</strong>${anchorId ? '<span class="ppt-ready-badge">已绑定</span>' : '<span class="meta">未生成</span>'}</div>
+
+          <label class="row"><input type="checkbox" data-field="ppt-use-anchor" ${ppt.useStyleAnchor === false ? "" : "checked"}> 生成后续页时自动延续锚点视觉风格</label>
+
+          ${asset ? button(ppt.styleAnchorId === asset.id ? "当前页已是风格锚点" : "设本页为全套风格锚点", "ppt-pin-anchor", asset.id, "ghost", ppt.styleAnchorId === asset.id ? "disabled" : "") : ""}
+
+        </div>
+
+        <div class="stack">
+
+          ${pptExportChoices(readyCount, plan.length, locked)}
+
+          ${asset ? `<details><summary>第 ${ppt.active + 1} 页文字校对与导出设置</summary><div class="stack">
+            ${button(`圈选或校对本页文字${pptTextboxesByImage(ppt, ppt.active)[asset.id]?.length ? "（" + pptTextboxesByImage(ppt, ppt.active)[asset.id].length + "）" : ""}`, "ppt-mark-text", "", "secondary", ui.pptExport ? "disabled" : locked)}
+            <label><input type="checkbox" data-field="ppt-preserve-image" ${edit.preserveImage === true ? "checked" : ""} ${ui.pptExport ? "disabled" : locked}> 在文字可编辑版中将本页整张保留为图片</label>
+          </div></details>` : ""}
+
+          ${pptExportStatus(ppt)}
+
+        </div>
+
+        <details class="ppt-inline-sync"><summary>修改本页文案与图示规划</summary><div class="stack">
+
+          <label class="field">本页标题<input class="input" data-field="ppt-inline-title" maxlength="120" value="${esc(activePage.title)}"></label>
+
+          <label class="field">本页正文${ppt.outlineOptions && activePage.layout === "agenda" ? "（随章节更新）" : ""}<textarea class="textarea" rows="4" data-field="ppt-inline-detail" maxlength="2000" ${ppt.outlineOptions && activePage.layout === "agenda" ? "readonly" : ""}>${esc(activePage.detail)}</textarea></label>
+
+          <label class="field">本页版式<select class="input" data-field="ppt-inline-layout" ${locked}>${pptLayoutOptions(activePage.layout)}</select></label>
+
+          ${pptPlanEditor(activePage, {scope: "inline", locked})}
+
+          ${button("保存并同步到大纲", "ppt-sync-slide-copy", "", "secondary", locked)}
+
+        </div></details>
+
+        <details class="ppt-image-route"><summary>本页图片的 AI 精修与重出</summary><div class="stack">
+
+        ${workspaceCommercial.memoryNotice("ppt", ppt)}
+        <label class="field">用一句话描述本页修改<textarea class="textarea" data-field="ppt-change" data-ai-send="ppt-ai-revise" maxlength="1000" ${submitLocked} placeholder="例如联网核实本页数据，或只调整配色并保留节点">${esc(edit.change ?? "")}</textarea></label>
+
+        ${button(pending.get("ppt") === "revise-slide" ? "AI 正在修改…" : "请 AI 优化本页提示词", "ppt-ai-revise", "", "secondary", submitLocked + " " + aiSendShortcut)}
+
+        ${pptStreamPreview()}
+
+        <p class="meta">AI 只整理本页提示词，按实际 Token 结算。确认重出后才生成图片。</p>
+
+        ${edit.suggestion ? `<label class="field">AI 建议（可编辑）<textarea class="textarea" data-field="ppt-suggestion" maxlength="4500">${esc(edit.suggestion)}</textarea></label>
+
+        ${button("采用建议", "ppt-apply-prompt", "", "secondary", submitLocked)}` : ""}
+
+        ${edit.webSearch ? workspaceCommercial.searchSources(edit.webSearch, "ppt-slide-" + ppt.active) : ""}
+
+        <details><summary>查看本页生图提示词及补充要求</summary>
+
+          <p class="ppt-prompt-preview meta">${esc(pptImagePrompt(ppt, ppt.active, {}, false))}</p>
+
+          <textarea class="textarea" aria-label="补充本页生图提示词" data-field="ppt-prompt" maxlength="4500" ${submitLocked}>${esc(edit.prompt || "")}</textarea></details>
+
+        ${modelSelect("ppt-model", "image", "generate", ppt.model)}
+
+        ${pptResolutionControl(ppt)}
+
+        ${button("按所选分辨率重出本页", ready ? "ppt-redo" : "ppt-board-redo", "", "primary", submitLocked)}
+
+      </div></details></aside></div>`;
+
   }
-  if (!Number.isInteger(ppt.active) || ppt.active < 0 || ppt.active >= plan.length) ppt.active = 0;
+
+  const sessions = pptSessionList();
+
+  const toolbar = `<div class="row-between ppt-session-toolbar">
+
+    <div class="row steps" aria-label="PPT 进度">${steps}</div>
+
+    <div class="row">
+
+      ${sessions.length ? `<select class="input" aria-label="切换 PPT 历史对话" data-field="ppt-chat-history" ${sessionLocked}>
+
+        <option value="">${state.activeProjectId ? "项目内历史对话" : "历史对话"}</option>${sessions.map(({id, title}) => `<option value="${esc(id)}">${esc(title.slice(0, 36))}</option>`).join("")}</select>` : ""}
+
+      ${button("＋ 新对话", "ppt-new-chat", "", "secondary", sessionLocked)}
+
+    </div></div>`;
+
+  return page("PPT 工作台", `<div class="row ppt-project-toolbar" id="ppt-project-controls" role="group" aria-label="PPT 项目">
+
+    ${workspaceProjects.pptProjectControls()}</div>
+
+    <div class="ppt-project-editor" ${workspaceProjects.pptSwitching() ? "inert" : ""}>${toolbar + body}</div>`, "ppt-editor");
+
 }
+
+
+
+function normalizePptDraft(ppt) {
+
+  for (const key of ["outline", "boards", "pages", "discussion", "sourceWarnings", "tracked"]) {
+
+    if (!Array.isArray(ppt[key])) ppt[key] = [];
+
+  }
+
+  for (const key of ["history", "boardHistory", "pageEdits", "textboxes", "stalePages", "staleImageIds"]) {
+
+    if (!ppt[key] || typeof ppt[key] !== "object" || Array.isArray(ppt[key])) ppt[key] = {};
+
+  }
+
+  if (!ppt.outline.length || !ppt.outline.every(item => Array.isArray(item) && typeof item[0] === "string")) {
+
+    ppt.stage = ppt.maxStage = ppt.active = 0;
+
+    return;
+
+  }
+
+  for (const [index, boxes] of Object.entries(ppt.textboxes)) {
+    if (Array.isArray(boxes) && (ppt.boards[index] || ppt.pages[index])) ppt.textboxes[index] = pptTextboxesByImage(ppt, index);
+  }
+
+  if (![0, 1, 2, 3].includes(ppt.stage)) ppt.stage = 0;
+
+  if (![0, 1, 2, 3].includes(ppt.maxStage)) ppt.maxStage = ppt.stage;
+
+  const plan = pptPlan(ppt);
+
+  // Recover drafts advanced by the earlier outline-only preview.
+
+  if (ppt.maxStage === 3 && !plan.every((_, index) => Boolean(ppt.pages[index]))) {
+
+    ppt.maxStage = 2;
+
+    if (ppt.stage > 2) ppt.stage = 2;
+
+  }
+
+  if (!Number.isInteger(ppt.active) || ppt.active < 0 || ppt.active >= plan.length) ppt.active = 0;
+
+}
+
+
 
 function localDate(value) {
   return value ? new Date(value * 1000).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }) : "本次体验";
@@ -1408,7 +2026,7 @@ function guestDraftConflicts(draft) {
   const conflicts = key => Object.entries(draft[key]).some(([field, value]) =>
     Object.hasOwn(current[key], field) && JSON.stringify(current[key][field]) !== JSON.stringify(value));
   return [
-    (draft.homePrompt && current.homePrompt && draft.homePrompt !== current.homePrompt || draft.files.some(([slot]) => slot === "home" && ui.file.home)) && "首页",
+    (draft.homePrompt && current.homePrompt && draft.homePrompt !== current.homePrompt || draft.files.some(([slot]) => homeReferenceSlots.includes(slot) && ui.file[slot])) && "首页",
     (conflicts("generation") || draft.files.some(([slot]) => slot.startsWith("generation-reference") && ui.file[slot])) && "生图",
     (conflicts("edit") || draft.files.some(([slot]) => (slot === "image" || slot.startsWith("reference")) && ui.file[slot])) && "图片编辑",
     (conflicts("poster") || draft.files.some(([slot]) => (slot.startsWith("poster-") || ["logo", "qr"].includes(slot)) && ui.file[slot])) && "海报",
@@ -1428,8 +2046,8 @@ async function restoreGuestDraft(draft) {
     if (owner === identity) notify(`草稿素材未带入。${error.message} 可再点「带入登录前的草稿」。`);
     return false;
   }
-  if (draft.homePrompt || draft.files.some(([slot]) => slot === "home")) {
-    ui.homePrompt = draft.homePrompt;
+  if (draft.homePrompt || draft.files.some(([slot]) => homeReferenceSlots.includes(slot))) {
+    if (draft.homePrompt) ui.homePrompt = draft.homePrompt;
     ui.homeMode = draft.homeMode;
     saveHomeComposer();
   }
@@ -1614,6 +2232,7 @@ const adminGroups = [
     ["models", "模型中心", "管理服务连接、模型上架和默认模型。"],
     ["skills", "Agent 与 Skills", "查看工具能力，维护补充规则。"],
     ["templates", "模板管理", "维护工作台模板。"],
+    ["ppt-outline-rules", "PPT 大纲规则", "编辑 PPT 需求沟通、大纲和改稿使用的系统提示词。"],
     ["policy", "生图规则", "查看和启停生图规则。"],
     ["upscale", "超分设置", "查看本地引擎状态，管理本账号的百炼配置。"]
   ]],
@@ -1713,6 +2332,7 @@ function adminView() {
     skills: () => workspaceCommercial.skillsPanel(true),
     users: adminUsersView,
     templates: () => workspaceProjects.adminPanel(),
+    "ppt-outline-rules": adminPptOutlineRulesView,
     access: () => opsView("access"),
     policy: adminPolicyView,
     upscale: () => `<section class="commercial-admin stack" aria-labelledby="admin-upscale-title">
@@ -1741,7 +2361,10 @@ function adminStorageView() {
   const storage = ui.storage;
   return `<section class="card commercial-admin stack" aria-label="聊天记录与存储">
     <div><h2>聊天记录与存储</h2><p class="meta">AI 对话、PPT 和海报的聊天记录与摘要会自动保存到本地，关闭后仍可继续使用。</p></div>
-    ${storage ? `<label class="field">当前保存文件夹<input class="input" readonly value="${esc(storage.directory)}"></label>
+    ${storage ? `<div class="row storage-directory">
+      <label class="field">当前保存文件夹<input class="input" readonly value="${esc(storage.directory)}"></label>
+      ${storage.canOpenDirectory ? button("打开文件夹", "admin-open-storage", "", "secondary") : ""}
+      </div>
       <label class="field">聊天记录与摘要数据库<input class="input" readonly value="${esc(storage.database)}"></label>
       <p class="meta">这里显示正在使用的保存位置，无需另外创建聊天记录文件。压缩只整理发送给模型的内容，不会删除原始记录。</p>
       <p class="meta">备份时，请先正常关闭本地工作台服务，再复制整个保存文件夹；其中也包含项目、素材和服务连接配置，请妥善保管。</p>`
@@ -1762,8 +2385,23 @@ function adminPolicyView() {
   </section>`;
 }
 
+function adminPptOutlineRulesView() {
+  const rule = ui.pptOutlineRule;
+  return `<section class="card commercial-admin stack" aria-labelledby="ppt-outline-rules-title">
+    <div><h2 id="ppt-outline-rules-title">PPT 大纲规则</h2><p class="meta">保存后应用于全站后续的 PPT 需求沟通、生成大纲和改稿。当前页面选项和已有大纲按各自项目处理。</p></div>
+    ${rule ? `<form class="stack" id="ppt-outline-rules-form">
+      <input type="hidden" name="revision" value="${rule.revision}">
+      <label class="field">系统提示词<textarea class="textarea" name="text" rows="18" maxlength="${rule.maximum}">${esc(rule.text)}</textarea></label>
+      <div class="row"><button class="btn btn-primary" type="submit">保存规则</button>
+      <button class="btn btn-secondary" type="submit" value="restore">恢复默认</button>
+      <span class="meta" role="status">${rule.isDefault ? "正在使用默认规则。" : "正在使用自定义规则。"}</span></div>
+    </form>` : '<p class="meta" role="status">正在读取 PPT 大纲规则…</p>'}
+  </section>`;
+}
+
 const views = {
   home: homeView, tools: toolView, image: generationView, "image-edit": imageView, poster: posterView, ppt: pptView,
+  labs: () => window.CreativeLabs?.view?.() || "",
   projects: workspaceProjects.view, assets: assetsView, credits: creditsView, admin: adminView,
   chat: workspaceCommercial.chatView, jobs: jobsView,
   skills: () => page("创作指南", workspaceCommercial.skillsPanel(), "skills-guide", '<a href="/#chat">返回 AI 对话</a>'),
@@ -1776,6 +2414,10 @@ function render() {
   const fieldScroll = content.querySelector(".studio-control-fields")?.scrollTop || 0;
   const galleryScroll = content.querySelector(".studio-gallery")?.scrollTop || 0;
   const pptToolsScroll = content.querySelector(".ppt-outline-tools")?.scrollTop || 0;
+  const previousRail = content.querySelector(".ppt-slide-rail");
+  const previousSlide = previousRail?.querySelector('[aria-pressed="true"]')?.dataset.value;
+  const pptRailScroll = previousRail?.scrollLeft || 0;
+  const pptRailTop = previousRail?.scrollTop || 0;
   const editScroll = Array.from(content.querySelectorAll("[data-edit-scroll]"), node => node.scrollTop);
   const posterScroll = new Map(Array.from(content.querySelectorAll("[data-poster-scroll]"), node =>
     [node.dataset.posterScroll, [node.scrollLeft, node.scrollTop]]));
@@ -1783,6 +2425,15 @@ function render() {
   content.innerHTML = views[ui.route]();
   const pptTools = content.querySelector(".ppt-outline-tools");
   if (pptTools) pptTools.scrollTop = pptToolsScroll;
+  const pptRail = content.querySelector(".ppt-slide-rail");
+  if (pptRail) {
+    pptRail.scrollLeft = pptRailScroll;
+    pptRail.scrollTop = pptRailTop;
+    const selected = pptRail.querySelector('[aria-pressed="true"]');
+    if (selected && selected.dataset.value !== previousSlide) {
+      selected.scrollIntoView({block: "nearest", inline: "nearest"});
+    }
+  }
   if (ui.route === "jobs") {
     updateJobList();
     renderTaskPanel();
@@ -1812,12 +2463,30 @@ function render() {
     if (link.dataset.nav === ui.route) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");
   });
+  if (ui.route === "labs") {
+    window.CreativeLabs?.setAssetsProvider?.(() => ui.files || []);
+    window.CreativeLabs?.bind?.(content);
+  } else {
+    window.CreativeLabs?.unmount?.();
+  }
   if (ui.route === "tools") filterTools();
   if (ui.route === "assets") filterAssets();
+  window.Studio3D?.onRender?.(ui.route);
+  window.Studio3D?.updateTasksPill?.(live.allJobs);
 }
-function closeMenu() {
-  document.body.classList.remove("menu-open");
-  document.querySelector(".menu-button").setAttribute("aria-expanded", "false");
+function setMenuOpen(open, restoreFocus = false) {
+  const trigger = document.querySelector(".menu-button");
+  document.body.classList.toggle("menu-open", open);
+  document.querySelector(".menu-scrim").hidden = !open;
+  trigger.setAttribute("aria-expanded", String(open));
+  for (const section of document.querySelectorAll("#content, .pagefoot, #workspace-save-notice, .topnav-inner > .row:last-child, .skip-nav")) {
+    section.inert = open;
+  }
+  if (open) (document.querySelector('.side-nav [aria-current="page"]') || document.querySelector(".side-nav a")).focus();
+  else if (restoreFocus) trigger.focus({preventScroll: true});
+}
+function closeMenu(restoreFocus = false) {
+  if (document.body.classList.contains("menu-open")) setMenuOpen(false, restoreFocus);
 }
 async function refreshRoute() {
   const owner = identity;
@@ -1835,6 +2504,14 @@ async function refreshRoute() {
       if (section === "models") await workspaceCommercial.refresh("admin");
       if (section === "templates") await workspaceProjects.refresh("admin");
       if (section === "upscale") await refreshUpscaleSettings();
+      if (section === "ppt-outline-rules") {
+        const rule = await api("admin/ppt-outline-rules");
+        if (owner === identity && ui.route === "admin" && activeAdminSection() === section) {
+          ui.pptOutlineRule = rule;
+          const detail = document.querySelector("#ops-content");
+          if (detail) detail.innerHTML = adminPptOutlineRulesView();
+        }
+      }
       if (section === "policy") {
         const policy = await api("admin/image-policy");
         if (owner === identity && ui.route === "admin" && activeAdminSection() === section) {
@@ -1898,6 +2575,8 @@ async function refreshRoute() {
 }
 function syncRoute() {
   if (!workspaceCommercial.confirmSkillsNavigation()) return;
+  const previousRoute = ui.route;
+  const fromDrawer = document.body.classList.contains("menu-open");
   const legacyAccount = location.pathname === "/" && location.hash === "#account";
   if (legacyAccount) {
     history.replaceState(null, "", "/#" + ui.route);
@@ -1935,6 +2614,7 @@ function syncRoute() {
   const focusedMenuItem = document.activeElement?.dataset.opsFocus;
   render();
   window.scrollTo(0, 0);
+  if ((fromDrawer || ui.route !== previousRoute) && !focusedMenuItem && !authEntry && !lockedRoute) content.focus({preventScroll: true});
   if (focusedMenuItem) {
     const restoreMenuFocus = () => content.querySelector(`[data-ops-focus="${CSS.escape(focusedMenuItem)}"]`)
       ?.focus({preventScroll: true});
@@ -2182,7 +2862,12 @@ async function runPromptReview() {
 }
 
 const actions = {
+  "skip-nav": () => content.focus(),
   route: go,
+  "admin-open-storage": async () => {
+    await api("admin/storage/open", "POST");
+    notify("已打开保存文件夹。");
+  },
   "open-tool": openTool,
   "studio-format": value => {
     if (ui.route !== "image" || !Object.hasOwn(studioFormats, value)) return;
@@ -2218,9 +2903,10 @@ const actions = {
     rail.scrollBy({left: Math.sign(Number(value)) * Math.max(96, rail.clientWidth * .8), behavior});
   },
   "toggle-sidebar": () => {
-    const open = document.body.classList.toggle("menu-open");
-    document.querySelector(".menu-button").setAttribute("aria-expanded", active(open));
+    const open = !document.body.classList.contains("menu-open");
+    setMenuOpen(open, !open);
   },
+  "close-sidebar": () => closeMenu(true),
   "open-auth": () => openAuth(),
   "open-account": openAccount,
   "open-upscale-settings": () => {
@@ -2301,8 +2987,20 @@ const actions = {
     } catch (error) { notify(error.message); }
   },
   "retry-workspace-save": async () => {
-    try { await flushSave(true); notify("草稿已保存。"); }
+    try {
+      await flushSave(true);
+      if (ui.pptRefineStatus?.ppt === state.ppt && ui.pptRefineStatus.saveFailed) {
+        ui.pptRefineStatus = {ppt: state.ppt, message: "调整稿已应用并保存。"};
+        if (ui.route === "ppt") render();
+      }
+      notify("草稿已保存。");
+    }
     catch (error) { notify(error.message); }
+  },
+  "download-workspace-draft": async () => {
+    if (!account) return;
+    await workspaceMedia.download({filename: "工作台未保存草稿-" + new Date().toISOString().slice(0, 10) + ".json",
+      render: () => new Blob([JSON.stringify(serializeWorkspace(), null, 2)], {type: "application/json;charset=utf-8"})});
   },
   "refresh-users": refreshRoute,
   "manage-user": openAdminUserForm,
@@ -2365,28 +3063,44 @@ const actions = {
       return apply();
     }
     if (ui.homeMode === "ppt") {
-      if (brief && brief !== state.ppt.brief) {
-        state.ppt.brief = brief;
-        state.ppt.stage = 0;
-        state.ppt.maxStage = 0;
-        save();
+      if (!brief || brief === state.ppt.brief.trim()) return go("ppt");
+      if (brief.length > 6000) return notify("PPT 汇报内容最多 6000 个字符，请缩短首页描述后再带入。");
+      if (pending.has("ppt") || workspaceProjects.pptSwitching()) return notify("PPT 工作台正在处理上一项操作，请稍后再带入。");
+      if (hasPptWork(state.ppt, state.uploads)) {
+        const previousDraft = state.ppt;
+        return openModal("为这个主题新建 PPT 对话？", "当前草稿会存入本项目或独立草稿的「历史对话」，可随时重新打开。",
+          "新对话将使用首页填写的汇报内容。", "保留原稿并新建", async () => {
+            if (state.ppt !== previousDraft || workspaceProjects.pptSwitching()) return notify("当前 PPT 已切换，请重新带入首页内容。");
+            const switched = await switchPptChat("", brief);
+            if (switched && ui.route === "home") go("ppt");
+          });
       }
+      state.ppt.brief = brief;
+      save();
       return go("ppt");
     }
     const draft = imageGeneration();
-    const reference = ui.file.home;
-    const addReference = reference && !generationReferenceSlots.some(slot => ui.file[slot]?.url === reference.url);
+    const home = homeReferenceSlots.map(slot => ui.file[slot]).filter(file => file?.url);
+    const existing = generationReferenceSlots.map(slot => ui.file[slot]).filter(file => file?.url);
+    const seen = new Set(home.map(file => file.url));
+    const ordered = [...home, ...existing.filter(file => !seen.has(file.url))];
+    if (home.length && ordered.length > generationReferenceSlots.length) {
+      return openModal("工作台参考图位置不足", `首页和工作台合并后有 ${ordered.length} 张，工作台可保留 ${generationReferenceSlots.length} 张。`,
+        "首页参考图和工作台原稿均已保留。可先打开工作台移除部分旧图，再从首页带入。", "查看工作台", () => go("image"));
+    }
+    const reordered = home.length && existing.some((file, index) => ordered[index]?.url !== file.url);
+    const replacePrompt = brief && draft.prompt?.trim() && draft.prompt.trim() !== brief;
     const apply = () => {
-      if (addReference) {
-        const slot = availableReferenceSlots("image")[0];
-        if (!slot) return notify("参考图位置已满。请从侧栏打开 AI 生图，移除旧图后再带入首页参考图。");
-        assignFile(slot, reference);
-      }
+      if (home.length) writeReferenceOrder(generationReferenceSlots, ordered);
       if (brief) draft.prompt = brief;
       rememberWorkbench("image");
       openTool("text");
     };
-    if (brief && draft.prompt?.trim() && draft.prompt.trim() !== brief) {
+    if (reordered) {
+      return openModal("按首页图号带入参考图？", `首页的 ${home.length} 张参考图按原顺序排在前面，其余工作台参考图排在后面，共 ${ordered.length} 张。`,
+        replacePrompt ? "首页的画面描述也会替换工作台描述。取消可继续保留原稿。" : "取消可继续保留工作台原来的图号。", "按首页顺序带入", apply);
+    }
+    if (replacePrompt) {
       return openModal("替换生图的画面描述？", "将带入首页填写的描述。", "原有参考图、生成设置和任务记录会保留。", "替换描述", apply);
     }
     return apply();
@@ -2425,25 +3139,42 @@ const actions = {
   },
   file: (value, single = false) => {
     if (ui.uploading) return notify("正在处理图片，请稍等。");
+    if (value === "home" && homeReferenceSlots.every(slot => ui.file[slot])) return notify("首页最多添加 9 张参考图，请先移除一张。");
     if (["reference", "generation-reference"].includes(value) && !availableReferenceSlots(value === "reference" ? state.image.tool : "image").length) return notify("参考图位置不足，请移除旧图或切换模型。");
     ui.fileTarget = value;
     fileInput.value = "";
-    fileInput.multiple = !single && ["reference", "generation-reference", "poster-reference", "library", "ppt"].includes(value);
+    fileInput.multiple = !single && ["home", "reference", "generation-reference", "poster-reference", "library", "ppt"].includes(value);
     fileInput.accept = ["ppt", "library"].includes(value) ? documentExtensions.map(extension => "." + extension).concat(".png", ".jpg", ".jpeg", ".webp", ".gif").join(",") : "image/png,image/jpeg,image/webp,image/gif";
     fileInput.click();
   },
   "detach-file": value => {
+    const slots = homeReferenceSlots.includes(value) ? homeReferenceSlots :
+      generationReferenceSlots.includes(value) ? generationReferenceSlots : null;
+    if (slots && ui.uploading) return notify("正在添加参考图，请稍等。");
+    const restoreFocus = slots && document.activeElement?.dataset.action === "detach-file";
     delete ui.file[value];
     delete state.uploads[value];
+    if (slots) writeReferenceOrder(slots, slots.map(slot => ui.file[slot]).filter(Boolean));
     if (value === "image") {
       delete state.image.source;
       state.image.text = "";
       workspaceRegions.reset();
       Object.assign(ui, {imageView: "原图", picked: "", selecting: false});
     }
-    if (pptSlots.includes(value)) state.ppt.maxStage = 0;
+    if (pptSlots.includes(value)) {
+
+      if (state.ppt.outline?.length) state.ppt.briefDirty = true;
+
+      else state.ppt.maxStage = 0;
+
+    }
     save();
     render();
+    if (restoreFocus) {
+      const next = content.querySelector(`[data-action="detach-file"][data-value="${value}"]`) ||
+        content.querySelector(`[data-action="file"][data-value="${slots[0]}"]`);
+      next?.focus({preventScroll: true});
+    }
   },
   "image-ratio": value => {
     const draft = imageDraft();
@@ -2566,6 +3297,159 @@ const actions = {
     render();
   },
   "poster-mode": value => { state.poster.mode = value; save(); render(); },
+  "poster-style": value => {
+    const card = posterStyleCards.find(item => item.id === value);
+    if (!card) return;
+    state.poster.styleKey = card.id;
+    state.poster.preset = card.preset;
+    save();
+    render();
+  },
+  "poster-primary-format": value => {
+    if (!posterFormats.some(item => item.id === value)) return;
+    state.poster.primaryFormat = value;
+    state.poster.selected = value;
+    state.poster.exports = [value];
+    save();
+    render();
+  },
+  "poster-toggle-formats": () => {
+    state.poster.showAllFormats = !state.poster.showAllFormats;
+    save();
+    render();
+  },
+  "poster-batch-count": value => {
+    const n = Number(value);
+    if (n !== 1 && n !== 2) return;
+    state.poster.batchCount = n;
+    save();
+    render();
+  },
+  "poster-text-mode": value => {
+    if (value !== "ai" && value !== "overlay") return;
+    state.poster.textMode = value;
+    if (value === "overlay") state.poster.promptOnly = false;
+    save();
+    render();
+  },
+  "poster-layout-pos": value => {
+    if (!["auto", "top", "bottom", "left"].includes(value)) return;
+    state.poster.layoutStyle = value;
+    save();
+    render();
+    updatePosterPreview();
+  },
+  "poster-gallery-mode": value => {
+    state.poster.galleryMode = value === "grid" ? "grid" : "focus";
+    save();
+    render();
+  },
+  "poster-focus": value => {
+    state.poster.focusedKey = value;
+    state.poster.galleryMode = "focus";
+    save();
+    render();
+  },
+  "poster-approve": value => {
+    const item = posterResult(value);
+    if (!item?.asset) return;
+    const list = new Set(Array.isArray(state.poster.approvedKeys) ? state.poster.approvedKeys : []);
+    if (list.has(item.key) || list.has(item.asset.id)) {
+      list.delete(item.key);
+      list.delete(item.asset.id);
+      notify("已取消定稿标记。");
+    } else {
+      list.add(item.key);
+      notify("已加入「已定稿」交付区。");
+    }
+    state.poster.approvedKeys = [...list];
+    save();
+    render();
+  },
+  "poster-ideate": () => ideatePosterCopy(),
+  "poster-refine-toggle": () => {
+    state.poster.refineOpen = !state.poster.refineOpen;
+    save();
+    render();
+    if (state.poster.refineOpen) content.querySelector('[data-field="poster-refine-text"]')?.focus({preventScroll: true});
+  },
+  "poster-quick-refine": value => {
+    const item = posterQuickRefines[Number(value)];
+    const text = typeof item === "string" ? item : item?.text;
+    if (!text) return;
+    state.poster.refineText = text;
+    save();
+    const input = content.querySelector('[data-field="poster-refine-text"]');
+    if (input) {
+      input.value = text;
+      input.focus();
+    } else render();
+  },
+  "poster-refine-submit": value => refinePosterResult(value),
+  "poster-extend-open": value => {
+    const item = posterResult(value);
+    if (!item?.asset) return notify("请先生成至少一张满意的海报。");
+    const sameBase = state.poster.extendOpen && state.poster.extendSourceKey === item.key;
+    state.poster.extendOpen = !sameBase;
+    state.poster.extendSourceKey = item.key;
+    if (state.poster.extendOpen && (!Array.isArray(state.poster.extendTargets) || !state.poster.extendTargets.length)) {
+      state.poster.extendTargets = posterExtendBundles[0].formats.filter(id => id !== item.format.id);
+    }
+    save();
+    render();
+  },
+  "poster-extend-close": () => {
+    state.poster.extendOpen = false;
+    save();
+    render();
+  },
+  "poster-extend-bundle": value => {
+    if (value === "clear") {
+      state.poster.extendTargets = [];
+    } else {
+      const bundle = posterExtendBundles.find(item => item.id === value);
+      if (!bundle) return;
+      const base = posterResult(state.poster.extendSourceKey);
+      state.poster.extendTargets = bundle.formats.filter(id => !base || id !== base.format.id);
+    }
+    save();
+    render();
+  },
+  "poster-extend-toggle": value => {
+    if (!posterFormats.some(item => item.id === value)) return;
+    const set = new Set(Array.isArray(state.poster.extendTargets) ? state.poster.extendTargets : []);
+    if (set.has(value)) set.delete(value);
+    else set.add(value);
+    state.poster.extendTargets = [...set];
+    save();
+    render();
+  },
+  "poster-extend-submit": value => extendPosterFormats(value),
+  "poster-apply-example": value => {
+    const ex = posterStarterExamples.find(item => item.id === value);
+    if (!ex) return;
+    const card = posterStyleCards.find(item => item.id === ex.style) || posterStyleCards[0];
+    Object.assign(state.poster, {
+      mode: "manual",
+      title: ex.title,
+      subtitle: ex.subtitle,
+      date: ex.date,
+      prompt: ex.prompt,
+      styleKey: card.id,
+      preset: card.preset,
+      primaryFormat: ex.format,
+      selected: ex.format,
+      exports: [ex.format],
+      textMode: "ai",
+      promptOnly: false
+    });
+    save();
+    render();
+    notify(`已填入「${ex.name}」范例，直接点左下角“生成主海报”即可体验！`);
+  },
+  "poster-generate-master": () => createPosterMaster(),
+  "poster-export-approved": () => outputPosters(false, true),
+  "poster-save-single": value => saveSinglePoster(value),
   "new-poster-project": () => workspaceProjects.switchPoster(),
   "poster-discuss": () => posterAdvisor(),
   "poster-new-chat": () => switchPosterChat(),
@@ -2589,10 +3473,111 @@ const actions = {
   },
   "ppt-sample": () => {
     state.ppt.brief = "做一套 6 页的仓配协同项目简报。给管理层看，包含系统架构和下一步计划。";
-    state.ppt.maxStage = 0;
+    if (state.ppt.outline?.length) state.ppt.briefDirty = true;
+    else state.ppt.maxStage = 0;
     save();
     render();
   },
+  "ppt-dismiss-brief-dirty": () => {
+    delete state.ppt.briefDirty;
+    save();
+    render();
+  },
+  "ppt-board-pilot": () => buildPptPages("board-pilot"),
+  "ppt-outline-add": value => pptOutlineMutate("add-after", Number(value)),
+  "ppt-outline-dup": value => pptOutlineMutate("duplicate", Number(value)),
+  "ppt-outline-up": value => pptOutlineMutate("move-up", Number(value)),
+  "ppt-outline-down": value => pptOutlineMutate("move-down", Number(value)),
+  "ppt-outline-del": value => pptOutlineMutate("delete", Number(value)),
+  "ppt-outline-toggle": value => {
+    const set = ui.pptOutlineCollapsed instanceof Set ? ui.pptOutlineCollapsed : (ui.pptOutlineCollapsed = new Set());
+    const idx = Number(value);
+    if (set.has(idx)) set.delete(idx);
+    else set.add(idx);
+    render();
+  },
+  "ppt-outline-toggle-all": () => {
+    const set = ui.pptOutlineCollapsed instanceof Set ? ui.pptOutlineCollapsed : (ui.pptOutlineCollapsed = new Set());
+    const len = state.ppt.outline.length;
+    const allCollapsed = len > 0 && Array.from({length: len}, (_, i) => i).every(i => set.has(i));
+    set.clear();
+    if (!allCollapsed) for (let i = 0; i < len; i++) set.add(i);
+    render();
+  },
+  "ppt-view-mode": value => {
+    ui.pptViewMode = value === "cinema" ? "cinema" : "standard";
+    render();
+  },
+  "ppt-present": () => {
+    const ppt = state.ppt;
+    const plan = pptPlan(ppt);
+    const slides = plan.map((page, index) => {
+      const id = pptDisplayedImage(ppt, index);
+      const file = ui.files.find(item => item.id === id);
+      return {title: page.title, detail: page.detail, layout: pptLayouts[page.layout] || "要点", url: file ? uploadDescriptor(file).url : ""};
+    });
+    window.Studio3D?.openPresentation?.(slides, ppt.active);
+  },
+  "ppt-pin-anchor": value => {
+    if (!visualExists(value)) return;
+    state.ppt.styleAnchorId = value;
+    state.ppt.useStyleAnchor = true;
+    save();
+    render();
+    notify("已将当前页设为全套 PPT 的视觉风格锚点。");
+  },
+  "ppt-sync-slide-copy": () => {
+    const editor = content.querySelector(".ppt-inline-sync");
+    if (!editor) return;
+    const meta = readPptPlanEditor(editor);
+    if (meta) syncPptSlideToOutline(editor.querySelector('[data-field="ppt-inline-title"]').value,
+      editor.querySelector('[data-field="ppt-inline-detail"]').value, editor.querySelector('[data-field="ppt-inline-layout"]').value, meta);
+  },
+  "ppt-retry-failed": () => {
+    const ppt = state.ppt;
+    const plan = pptPlan(ppt);
+    const ready = ppt.stage === 3;
+    const failedIndices = plan.map((_, index) => index).filter(index => {
+      const id = pptDisplayedImage(ppt, index);
+      const job = pptSlideJob(index, id);
+      return job && (job.status === "failed" || job.status === "unknown") && !visualExists(id);
+    });
+    if (!failedIndices.length) return notify("当前没有失败页面。");
+    ppt.active = failedIndices[0];
+    return buildPptPages(ready ? "final" : "board", {onlyIndices: failedIndices});
+  },
+  "ppt-export-fallback": () => savePpt("editable", {fallbackToImage: true}),
+  "ppt-export-review": value => {
+    const ppt = state.ppt, index = Number(value);
+    if (!Number.isInteger(index) || !pptDisplayedImage(ppt, index) || ui.pptExport) return;
+    if (ppt.stage === 1) { ppt.stage = 2; ppt.maxStage = Math.max(ppt.maxStage, 2); }
+    ppt.active = index;
+    save();
+    render();
+    markPptText();
+  },
+  "open-mockup-asset": (value, target) => {
+    const file = ui.files.find(item => item.id === value);
+    if (!file) return notify("图片暂不可用。");
+    window.Studio3D?.openMockup?.({url: uploadDescriptor(file).url, title: file.name, preset: target?.dataset?.mockupPreset});
+  },
+  "open-mockup-media": value => {
+    const item = mediaItems.get(value);
+    const url = item?.url || item?.src;
+    if (!url) return notify("请先加载图片。");
+    window.Studio3D?.openMockup?.({url, title: item.name || "作品预览"});
+  },
+  "open-mockup-slide": value => {
+    const ppt = state.ppt;
+    const index = Number(value);
+    const id = pptDisplayedImage(ppt, index);
+    const file = ui.files.find(item => item.id === id);
+    if (!file) return notify("本页尚无图片。");
+    const title = pptPlan(ppt)[index]?.title || `第 ${index + 1} 页`;
+    window.Studio3D?.openMockup?.({url: uploadDescriptor(file).url, title, preset: "laptop"});
+  },
+  "toggle-sidebar-collapse": () => window.Studio3D?.toggleSidebar?.(),
+  "open-command-palette": () => window.Studio3D?.openCommandPalette?.(),
   "ppt-outline": makeOutline,
   "ppt-jump-refine": () => {
     focusPptRefinement('[data-field="ppt-refine"]');
@@ -2617,9 +3602,8 @@ const actions = {
     focusPptRefinement('[data-action="ppt-refine-generate"]');
   },
   "ppt-manual-outline": openManualPptOutline,
-  "ppt-export-native": () => savePpt(false, true),
+  "ppt-export-native": () => savePpt("native"),
   "ppt-discuss": () => discussPpt(),
-  "ppt-search-send": () => discussPpt(true),
   "ppt-new-chat": () => switchPptChat(),
   "ppt-open-templates": () => {
     if (!scopeInProgress("ppt")) workspacePptTemplates.open(state.ppt.style, actions["ppt-style"]);
@@ -2666,7 +3650,14 @@ const actions = {
   "ppt-add-page": () => openStoryboardPage(true),
   "ppt-edit-page": () => openStoryboardPage(),
   "ppt-remove-page": removeStoryboardPage,
-  "ppt-slide": value => { state.ppt.active = Number(value); save(); render(); },
+  "ppt-slide": value => {
+    const index = Number(value);
+    if (!Number.isInteger(index) || index < 0 || index >= pptPlan(state.ppt).length) return;
+    state.ppt.active = index;
+    save();
+    render();
+    content.querySelector('.ppt-slide-rail [aria-pressed="true"]')?.focus({preventScroll: true});
+  },
   "ppt-slide-step": value => stepPptSlide(Number(value)),
   "ppt-final": () => buildPptPages("final"),
   "ppt-redo": () => buildPptPages("redo"),
@@ -2684,7 +3675,7 @@ const actions = {
   "ppt-use-boards": adoptPptBoards,
   "ppt-use-asset": choosePptAsset,
   "ppt-upload-page": uploadPptPageImage,
-  "ppt-export": value => savePpt(value === "editable"),
+  "ppt-export": value => savePpt(value),
   "ppt-mark-text": markPptText,
   "studio-example": value => {
     const example = imageExamples[Number(value)];
@@ -2710,13 +3701,14 @@ document.addEventListener("click", event => {
     if (action.startsWith("c-")) result = workspaceCommercial.handle(action, target.dataset.value, event);
     else if (action.startsWith("p-")) result = workspaceProjects.handle(action, target.dataset.value, event);
     else if (action.startsWith("region-")) result = workspaceRegions.handle(action, target.dataset.value);
-    else result = actions[action]?.(target.dataset.value);
+    else result = actions[action]?.(target.dataset.value, target);
     if (result instanceof Promise) result.catch(error => notify(error.message));
   }
 });
 content.addEventListener("input", event => {
   const field = event.target.dataset.field;
   const value = event.target.value;
+  if (field === "ppt-project-switch") return;
   if (field === "job-search") {
     filterTaskList(jobPage.filter, value);
     return;
@@ -2776,14 +3768,22 @@ content.addEventListener("input", event => {
   if (Object.hasOwn(modelFields, field)) {
     const [scope, key] = modelFields[field];
     (scope === "image" ? imageDraft() : state[scope])[key] = value;
-    if (field === "image-model") {
+    if (field === "image-model" || field === "poster-model") {
       save();
       render();
-      content.querySelector('[data-field="image-model"]')?.focus({preventScroll: true});
+      content.querySelector(`[data-field="${field}"]`)?.focus({preventScroll: true});
       return;
     }
   }
   if (field === "poster-prompt") state.poster.prompt = value;
+  if (field === "poster-refine-text") state.poster.refineText = value;
+  if (field === "poster-text-mode-select" && (value === "ai" || value === "overlay")) {
+    state.poster.textMode = value;
+    if (value === "overlay") state.poster.promptOnly = false;
+    save();
+    render();
+    return;
+  }
   if (field === "poster-plan-prompt" && state.poster.proposal?.promptVersion === 2) state.poster.proposal.prompt = value;
   if (field === "poster-prompt-only") {
     state.poster.promptOnly = event.target.checked;
@@ -2810,6 +3810,7 @@ content.addEventListener("input", event => {
     else state.ppt.refineDraft = value;
   }
   if (field === "ppt-template-asset") state.ppt.templateAssetId = value;
+  if (field === "ppt-citations") state.ppt.showCitations = event.target.checked;
   if (field === "ppt-chat-history" && value) {
     switchPptChat(value).catch(error => notify(error.message));
     return;
@@ -2863,14 +3864,40 @@ content.addEventListener("input", event => {
     render();
     content.querySelector('[data-field="edit-expand-direction"]:checked')?.focus({preventScroll: true});
   }
+  if (field === "ppt-use-anchor") {
+    state.ppt.useStyleAnchor = event.target.checked;
+    save();
+    return;
+  }
+  const syncBriefDirtyBanner = () => {
+    const slot = content.querySelector("[data-ppt-brief-dirty-slot]");
+    if (!slot || !state.ppt.briefDirty || !state.ppt.outline?.length || slot.querySelector(".ppt-dirty-banner")) return;
+    const locked = pending.has("ppt") || scopeInProgress("ppt") ? "disabled" : "";
+    slot.innerHTML = `<div class="ppt-dirty-banner" role="status">
+      <div><strong>需求或资料已变更，尚未同步到大纲</strong><span class="meta">已生成的大纲与页图均已保留，可重新生成大纲或继续编辑现有作品。</span></div>
+      <div class="row">${button("重新生成大纲", "ppt-outline", "", "primary", locked)}${state.ppt.stage === 0 ? button("切回已有大纲", "ppt-step", "1", "secondary", locked) : ""}${button("忽略提示", "ppt-dismiss-brief-dirty", "", "ghost")}</div>
+    </div>`;
+  };
   if (["ppt-brief", "ppt-level", "ppt-style"].includes(field)) {
     state.ppt[field.slice(4)] = value;
-    state.ppt.maxStage = 0;
+    if (state.ppt.outline?.length) {
+      state.ppt.briefDirty = true;
+      syncBriefDirtyBanner();
+    } else state.ppt.maxStage = 0;
+    if (field === "ppt-brief") {
+      const outlineBtn = content.querySelector('[data-action="ppt-outline"]');
+      if (outlineBtn && !pending.has("ppt") && !scopeInProgress("ppt")) {
+        outlineBtn.disabled = !(state.ppt.brief.trim() || pptSlots.some(key => ui.file[key]) || state.ppt.discussion.length);
+      }
+    }
   }
   if (field?.startsWith("ppt-requirement-")) {
     state.ppt.requirements ||= {};
     state.ppt.requirements[field.slice("ppt-requirement-".length)] = value;
-    state.ppt.maxStage = 0;
+    if (state.ppt.outline?.length) {
+      state.ppt.briefDirty = true;
+      syncBriefDirtyBanner();
+    } else state.ppt.maxStage = 0;
   }
   if (field === "ppt-structure" || field === "ppt-agenda") {
     const ppt = state.ppt;
@@ -2884,15 +3911,43 @@ content.addEventListener("input", event => {
     content.querySelector(`[data-field="${field}"]`)?.focus({preventScroll:true});
     return;
   }
-  if (["ppt-title", "ppt-detail", "ppt-layout", "ppt-chapter"].includes(field)) {
+  if (["ppt-title", "ppt-detail", "ppt-layout", "ppt-chapter", "ppt-outline-plan"].includes(field)) {
     const ppt = state.ppt;
     const index = Number(event.target.dataset.index);
     const previous = pptPlan(ppt);
-    ppt.outline[index][["ppt-title", "ppt-detail", "ppt-layout", "ppt-chapter"].indexOf(field)] = value;
+    if (field === "ppt-outline-plan") {
+      const editor = event.target.closest(".ppt-planning-editor");
+      const meta = readPptPlanEditor(editor);
+      if (!meta) return;
+      ppt.outline[index] = writePptPlanning(ppt.outline[index], meta);
+      editor.querySelector("summary").textContent = "核心逻辑图规划" + (meta.visualPlan?.diagramType ? " · " + meta.visualPlan.diagramType : "");
+    } else {
+      ppt.outline[index][["ppt-title", "ppt-detail", "ppt-layout", "ppt-chapter"].indexOf(field)] = value;
+    }
     const next = pptPlan(ppt);
     const origins = next.length === previous.length && next.every((page, pos) => page.source === previous[pos].source)
       ? next.map((_, pos) => pos) : undefined;
-    reconcilePptPages(ppt, previous, origins);
+    reconcilePptPages(ppt, previous, origins, {preserveImages: true});
+    const planPos = next.findIndex(item => item.source === index);
+    const badgeSlot = content.querySelector(`[data-ppt-card-badge="${index}"]`);
+    if (badgeSlot && planPos >= 0) {
+      const hasImg = Boolean(pptDisplayedImage(ppt, planPos));
+      badgeSlot.innerHTML = ppt.stalePages?.[planPos]
+        ? '<span class="ppt-stale-badge">大纲已更新 · 建议重出</span>'
+        : hasImg ? '<span class="ppt-ready-badge">已有页图</span>' : "";
+    }
+    if (ppt.outlineOptions) {
+      for (const page of next.filter(row => row.layout === "agenda")) {
+        const editor = content.querySelector(`[data-field="ppt-detail"][data-index="${page.source}"]`);
+        if (editor && page.source !== index) editor.value = page.detail;
+      }
+    }
+    if (field === "ppt-layout") {
+      save();
+      render();
+      content.querySelector(`[data-field="ppt-layout"][data-index="${index}"]`)?.focus({preventScroll:true});
+      return;
+    }
     const list = content.querySelector(".ppt-plan-order");
     if (list) {
       const plan = pptPlan(ppt);
@@ -2922,6 +3977,22 @@ content.addEventListener("input", event => {
   if (field === "guest-chat") ui.guestChatPrompt = value;
   if (field && !["home", "guest-chat", "search", "asset-search"].includes(field)) save();
 });
+content.addEventListener("change", event => {
+  if (event.target.dataset.field === "ppt-project-switch") {
+    workspaceProjects.switchPptProject(event.target).catch(error => notify(error.message));
+  }
+});
+content.addEventListener("wheel", event => {
+  const rail = event.target.closest(".ppt-slide-rail");
+  if (!rail || event.ctrlKey || Math.abs(event.deltaX) >= Math.abs(event.deltaY)) return;
+  // Only map vertical wheel to horizontal scroll when the rail is in horizontal-strip layout.
+  if (rail.scrollHeight > rail.clientHeight + 1 || rail.scrollWidth <= rail.clientWidth + 1) return;
+  const delta = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? rail.clientWidth : 1);
+  const next = Math.max(0, Math.min(rail.scrollWidth - rail.clientWidth, rail.scrollLeft + delta));
+  if (next === rail.scrollLeft) return;
+  event.preventDefault();
+  rail.scrollLeft = next;
+}, {passive: false});
 content.addEventListener("toggle", event => {
   const key = event.target.dataset?.imageParameters;
   if (key && event.target.isConnected) (ui.imageParameters ||= {})[key] = event.target.open;
@@ -2932,6 +4003,7 @@ document.addEventListener("submit", async event => {
       !upscaleDialog.contains(form) && !adminUserDialog.contains(form)) return;
   event.preventDefault();
   if ((form.id === "auth-form" && authBusy) || (form.id === "admin-user-form" && form.getAttribute("aria-busy") === "true")) return;
+  if (form.id === "ppt-outline-rules-form" && form.getAttribute("aria-busy") === "true") return;
   if (form.hasAttribute("data-project")) return workspaceProjects.submit(form);
   if (form.hasAttribute("data-commercial")) return workspaceCommercial.submit(form);
   const data = Object.fromEntries(new FormData(form));
@@ -3003,6 +4075,26 @@ document.addEventListener("submit", async event => {
     } else if (form.id === "image-policy-form") {
       ui.imagePolicy = await api("admin/image-policy", "PUT", {enabled: form.elements.enabled.checked});
       status.textContent = ui.imagePolicy.enabled ? "生图规则已启用。" : "生图规则已停用。";
+    } else if (form.id === "ppt-outline-rules-form") {
+      const restore = event.submitter?.value === "restore";
+      const owner = identity;
+      form.setAttribute("aria-busy", "true");
+      form.elements.text.readOnly = true;
+      form.querySelector('[value="restore"]').disabled = true;
+      try {
+        const rule = await api("admin/ppt-outline-rules", "PUT", {revision: Number(data.revision), text: data.text, restore});
+        if (owner !== identity) return;
+        ui.pptOutlineRule = rule;
+        if (form.isConnected) {
+          form.elements.revision.value = rule.revision;
+          form.elements.text.value = rule.text;
+          status.textContent = restore ? "已恢复默认规则。" : "规则已保存，将用于下一次 PPT 请求。";
+        }
+      } finally {
+        form.removeAttribute("aria-busy");
+        form.elements.text.readOnly = false;
+        form.querySelector('[value="restore"]').disabled = false;
+      }
     } else if (form.dataset.tokenSettlement) {
       await api(`admin/jobs/${form.dataset.tokenSettlement}/settle`, "POST", {input: Number(data.input), output: Number(data.output)});
       await refreshRoute();
@@ -3126,9 +4218,10 @@ async function acceptFiles(files, target, pasted = false, replaceSource = false)
   }
   const reference = ["reference", "generation-reference"].includes(target);
   const slots = reference ? availableReferenceSlots(target === "reference" ? state.image.tool : "image")
+    : target === "home" ? homeReferenceSlots.filter(slot => !ui.file[slot])
     : target === "ppt" ? pptSlots.filter(slot => !ui.file[slot])
     : target === "poster-reference" ? posterReferenceSlots.filter(slot => !ui.file[slot]) : [target];
-  if (!slots.length) return notify("上传位置已满，请先移除一个文件。");
+  if (!slots.length) return notify(target === "home" ? "首页最多添加 9 张参考图，请先移除一张。" : "上传位置已满，请先移除一个文件。");
   const owner = identity;
   const imageDocument = state.image;
   const posterDocument = state.poster;
@@ -3145,7 +4238,7 @@ async function acceptFiles(files, target, pasted = false, replaceSource = false)
         const item = await storeFile(normalizeFile(file, target, pasted), owner);
         if (!item) return;
         if (target === "ppt" && state.ppt !== pptDocument) return;
-        if ((reference || target === "image") && state.image !== imageDocument) return;
+        if ((reference || target === "image" || target === "home") && state.image !== imageDocument) return;
         if ((posterReferenceTargets.includes(target) || target === "logo" || target === "qr") && state.poster !== posterDocument) return;
         if (target !== "library") assignFile(slots[count], item);
         if (target === "reference") workspaceRegions.attach(slots[count]);
@@ -3158,14 +4251,17 @@ async function acceptFiles(files, target, pasted = false, replaceSource = false)
         ui.assetType = "上传素材";
         ui.assetSearch = "";
       }
-      if (target === "ppt") state.ppt.maxStage = 0;
+      if (target === "ppt") {
+        if (state.ppt.outline?.length) state.ppt.briefDirty = true;
+        else state.ppt.maxStage = 0;
+      }
       if (target === "image") resetEditSource();
       if (reference || target === "image") state.image.lastWorkspace = target === "generation-reference" ? "generate" : "edit";
       save();
     }
     const skipped = files.length - count - errors.length;
     notify([count ? `已添加 ${count} 个素材` : "", ...new Set(errors),
-      skipped > 0 ? (reference || target === "ppt" || target === "poster-reference" ? "素材已达上限，已跳过其余文件" : "此处仅接收 1 个素材") : ""].filter(Boolean).join("。"));
+      skipped > 0 ? (target === "home" ? `首页最多添加 9 张参考图，已跳过 ${skipped} 个文件` : reference || target === "ppt" || target === "poster-reference" ? "素材已达上限，已跳过其余文件" : "此处仅接收 1 个素材") : ""].filter(Boolean).join("。"));
   } finally {
     if (owner === identity) {
       ui.uploading = false;
@@ -3213,11 +4309,11 @@ function setPosterProduct(file) {
   const apply = () => {
     rememberWorkbench("poster");
     assignFile("poster-product", file);
-    state.poster.previewTab = "reference";
+    if (!posterResults().length) state.poster.previewTab = "results";
     save();
     go("poster");
     document.querySelector("#media-viewer").close();
-    notify("已带入产品主图。选择物料尺寸即可继续制作。");
+    notify("已带入产品主图。在左侧填好标题与风格即可生成主海报。");
     return true;
   };
   if (current && current.id !== file.id) {
@@ -3317,9 +4413,23 @@ content.addEventListener("scroll", event => {
 }, true);
 window.addEventListener("resize", syncStudioAssetArrows);
 window.addEventListener("hashchange", syncRoute);
+content.addEventListener("toggle", event => {
+  const details = event.target;
+  if (!(details instanceof HTMLDetailsElement)) return;
+  if (details.classList.contains("poster-advanced-box")) {
+    state.poster.advancedOpen = details.open;
+    save();
+  }
+}, true);
 content.addEventListener("keydown", event => {
   if (event.key === "Escape" && event.target.closest(".jobs-panel")) {
     closeTaskPanel();
+    return;
+  }
+  if (event.key === "Enter" && !event.shiftKey && !event.isComposing && event.target.dataset?.field === "poster-refine-text") {
+    event.preventDefault();
+    const submitBtn = event.target.closest(".poster-refine-row")?.querySelector('[data-action="poster-refine-submit"]');
+    if (submitBtn && !submitBtn.disabled) submitBtn.click();
     return;
   }
   const composer = event.target.closest("textarea[data-ai-send]");
@@ -3334,13 +4444,23 @@ content.addEventListener("keydown", event => {
     return;
   }
   if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey ||
-      !event.target.closest(".ppt-preview, .slide-grid")) return;
+      !event.target.closest(".ppt-preview, .ppt-cinema-stage, .ppt-slide-rail")) return;
   const direction = {ArrowLeft: -1, ArrowRight: 1}[event.key];
   if (!direction) return;
   event.preventDefault();
   stepPptSlide(direction);
 });
-document.addEventListener("keydown", event => { if (event.key === "Escape") closeMenu(); });
+document.querySelector(".side-nav").addEventListener("click", event => {
+  const link = event.target.closest("a");
+  if (link?.href === location.href && document.body.classList.contains("menu-open")) {
+    closeMenu();
+    content.focus({preventScroll: true});
+  }
+});
+matchMedia("(max-width: 760px)").addEventListener("change", event => { if (!event.matches) closeMenu(); });
+document.addEventListener("keydown", event => {
+  if (event.key === "Escape" && !event.defaultPrevented && !document.querySelector("dialog[open]")) closeMenu(true);
+});
 document.addEventListener("visibilitychange", () => { if (document.hidden && saveDirty) flushSave(); });
 window.addEventListener("beforeunload", event => {
   if (!account || (!saveDirty && !savePending && !workspaceCommercial.skillsHasUnsavedChanges())) return;
@@ -3349,4 +4469,82 @@ window.addEventListener("beforeunload", event => {
 });
 api("session").then(applySession).then(syncRoute).catch(error => {
   window.workspaceLoadFailed?.(error.message);
+});
+
+
+
+// Stage 1 PPT outline card drag-and-drop reordering (preserves existing slide images).
+
+let pptDragIndex = null;
+
+content.addEventListener("dragstart", event => {
+
+  const card = event.target.closest?.(".ppt-outline-card[data-outline-index]");
+
+  if (!card || event.target.closest("input, textarea, select, button")) return;
+
+  pptDragIndex = Number(card.dataset.outlineIndex);
+
+  card.classList.add("is-dragging");
+
+  if (event.dataTransfer) {
+
+    event.dataTransfer.effectAllowed = "move";
+
+    event.dataTransfer.setData("text/plain", String(pptDragIndex));
+
+  }
+
+});
+
+content.addEventListener("dragover", event => {
+
+  if (pptDragIndex === null) return;
+
+  const card = event.target.closest?.(".ppt-outline-card[data-outline-index]");
+
+  if (!card) return;
+
+  event.preventDefault();
+
+  if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+
+  content.querySelectorAll(".ppt-outline-card.is-drop-over").forEach(el => { if (el !== card) el.classList.remove("is-drop-over"); });
+
+  card.classList.add("is-drop-over");
+
+});
+
+content.addEventListener("drop", event => {
+
+  if (pptDragIndex === null) return;
+
+  const card = event.target.closest?.(".ppt-outline-card[data-outline-index]");
+
+  const from = pptDragIndex;
+
+  pptDragIndex = null;
+
+  content.querySelectorAll(".ppt-outline-card.is-dragging, .ppt-outline-card.is-drop-over").forEach(el => el.classList.remove("is-dragging", "is-drop-over"));
+
+  if (!card) return;
+
+  event.preventDefault();
+
+  const to = Number(card.dataset.outlineIndex);
+
+  if (Number.isInteger(from) && Number.isInteger(to) && from !== to) {
+
+    pptOutlineMutate("reorder", from, to);
+
+  }
+
+});
+
+content.addEventListener("dragend", () => {
+
+  pptDragIndex = null;
+
+  content.querySelectorAll(".ppt-outline-card.is-dragging, .ppt-outline-card.is-drop-over").forEach(el => el.classList.remove("is-dragging", "is-drop-over"));
+
 });

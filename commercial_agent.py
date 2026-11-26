@@ -6,6 +6,7 @@ import uuid
 from threading import Lock
 
 import commercial_animation as animation
+import commercial_context as context
 import commercial_ecommerce as ecommerce
 import commercial_image_tools as image_tools
 import commercial_provider as provider
@@ -35,6 +36,7 @@ SYSTEM = (
 
 
 MAX_CUSTOM_RULE = 2000
+PPT_OUTLINE_RULE = "ppt-outline"
 RULE_IDS = {"agent", *ecommerce.SKILLS}
 
 
@@ -54,22 +56,31 @@ def skill_catalog(db=None):
     return result
 
 
+def load_rule(db, identifier):
+    row = db.execute("SELECT instructions,revision FROM agent_creative_rules WHERE id=?", (identifier,)).fetchone()
+    return {"text": row["instructions"], "revision": row["revision"]} if row else {"text": "", "revision": 0}
+
+
 def save_rule(db, actor, identifier, body):
-    if identifier not in RULE_IDS:
+    if identifier not in RULE_IDS and identifier != PPT_OUTLINE_RULE:
         raise workspace.CommercialError(404, "找不到这项创作规则。")
     rule = workspace.text(body.get("text"), "补充规则", MAX_CUSTOM_RULE, 0)
     if any(ord(char) < 32 and char not in "\n\r\t" for char in rule):
         raise workspace.CommercialError(400, "补充规则包含无法保存的字符。")
     revision = body.get("revision")
-    row = db.execute("SELECT instructions,revision FROM agent_creative_rules WHERE id=?", (identifier,)).fetchone()
-    if type(revision) is not int or revision != (row["revision"] if row else 0):
+    previous = load_rule(db, identifier)
+    if type(revision) is not int or revision != previous["revision"]:
         raise workspace.CommercialError(409, "规则已在其他窗口更新。请保留本次编辑并刷新页面后重新核对。")
-    if rule == (row["instructions"] if row else ""):
+    if rule == previous["text"]:
         return {"text": rule, "revision": revision}
     db.execute("""INSERT INTO agent_creative_rules(id,instructions,revision) VALUES(?,?,?)
         ON CONFLICT(id) DO UPDATE SET instructions=excluded.instructions,revision=excluded.revision""",
         (identifier, rule, revision + 1))
-    workspace.audit(db, actor, "更新 Agent / Skill 补充规则" if rule else "恢复 Agent / Skill 默认规则", identifier)
+    if identifier == PPT_OUTLINE_RULE:
+        action = "更新 PPT 大纲编写规则" if rule else "恢复 PPT 大纲默认规则"
+    else:
+        action = "更新 Agent / Skill 补充规则" if rule else "恢复 Agent / Skill 默认规则"
+    workspace.audit(db, actor, action, identifier)
     return {"text": rule, "revision": revision + 1}
 
 
@@ -225,7 +236,7 @@ def start(db, owner, conversation, body, *, extra_input=0, search_planning=False
     vision_cost = min(len(selected_refs), ecommerce.MAX_VISION_REFERENCES) * ecommerce.VISION_TOKEN_BUDGET
     model, messages, turn = workspace.start_chat(
         db, owner, conversation, body, system=system, max_output=MAX_OUTPUT, include_history=True,
-        extra_input=len(fallback.encode("utf-8")) + 64 + extra_input + vision_cost, asset_ids=selected,
+        extra_input=context.estimate_tokens(fallback) + 64 + extra_input + vision_cost, asset_ids=selected,
         search_planning=search_planning,
     )
     return model, messages, turn, tools, fallback, references, image_model, skill, selected_refs

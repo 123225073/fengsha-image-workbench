@@ -18,6 +18,7 @@ for (const [name, colors] of Object.entries(palettes)) {
   assert.deepEqual(Array.from(native.colors), colors, name + ' has export palette');
   assert.equal(native.layout, 'points');
   assert.ok(library.visualGuide(name).includes(colors[2]));
+  assert.ok(!library.visualGuide(name).includes(name), 'template names stay out of slide copy');
   native.colors[0] = '#000000';
   assert.equal(library.nativeTemplate(name).colors[0], colors[0], 'callers cannot mutate library');
 }
@@ -44,11 +45,18 @@ assert.equal(library.referenceKey('商务深蓝'), '');
 assert.match(library.visualGuide('信号·技术分享', 'process'), /等宽字.*技术模块.*连接/);
 assert.match(library.visualGuide('海湾·商务提案', 'cover'), /副标题.*斜切/);
 assert.match(library.visualGuide('纸本·研究纪要', 'comparison'), /宋体.*细竖线/);
+const diagrams = {architecture: '数据流', mechanism: '反馈', timeline: '时间轴',
+  data_chart: '单位', matrix: '交叉矩阵', case_split: '案例场景'};
+for (const [layout, wording] of Object.entries(diagrams)) {
+  for (const name of [...references.map(([name]) => name), '基础·商务蓝', '实施路线图']) {
+    assert.ok(library.visualGuide(name, layout).includes(wording), name + ' / ' + layout);
+  }
+}
 assert.notEqual(library.visualGuide('海湾·商务提案', 'cover'), library.visualGuide('海湾·商务提案', 'agenda'));
 const installed = {
   key: 'festival-shore', name: '试验演讲', category: '舞台演讲', title: '海岸舞台',
   colors: ['#F7F3E5', '#233D31', '#A97537'], inner: ['#233D31', '#F7F3E5', '#A97537'],
-  summary: '外接模板说明', type: '中文无衬线标题。', pages: {cover: '全幅封面。', points: '内容以两栏对照。'},
+  summary: '外接模板说明', type: '中文无衬线标题。', pages: {cover: '全幅封面。', points: '内容以两栏对照。', matrix: '按样式定制的矩阵。'},
   keywords: ['试验'],
 };
 const enhanced = vm.createContext({esc: context.esc, workspacePptReferenceCatalog: [installed]});
@@ -59,6 +67,8 @@ assert.equal(catalog.referenceKey(installed.name), installed.key);
 assert.deepEqual(Array.from(catalog.nativeTemplate(installed.name).colors), installed.colors);
 assert.match(catalog.visualGuide(installed.name, 'points'), /底色 #233D31.*内容以两栏对照/);
 assert.match(catalog.visualGuide(installed.name, 'cover'), /底色 #F7F3E5.*全幅封面/);
+assert.match(catalog.visualGuide(installed.name, 'matrix'), /按样式定制的矩阵/);
+assert.match(catalog.visualGuide(installed.name, 'timeline'), /时间轴/);
 assert.match(catalog.summary(installed.name), /festival-shore\.jpg/);
 assert.equal(catalog.referenceKey('商务深蓝'), '');
 console.log('PASS: built-in and installed image templates, legacy styles excluded from picker, native palettes retained');

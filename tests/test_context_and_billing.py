@@ -42,6 +42,27 @@ class ChatProviderTests(unittest.TestCase):
 
 
 class ContextTests(unittest.TestCase):
+    def test_token_excerpt_keeps_user_correction_and_last_conclusion(self):
+        messages = [{'role': 'user', 'content': '资料' * 2500 + '。更正：预算改为三千。'},
+                    {'role': 'assistant', 'content': '说明' * 2500 + '。末尾结论：进入第二阶段。'}]
+        result = context.excerpt_history(messages, '下一步', 100, tokens=True)
+        self.assertLessEqual(context.estimate_tokens(result), 100)
+        self.assertIn('三千', result)
+        self.assertIn('第二阶段', result)
+        self.assertLess(result.index('三千'), result.index('第二阶段'))
+
+    def test_weighted_context_counts_chinese_ascii_and_framing(self):
+        self.assertEqual(context.estimate_tokens('字' * 20_000), 27_000)
+        self.assertEqual(context.estimate_tokens('x' * 100), 35)
+        self.assertEqual(context.message_tokens([{'content': 'x' * 100}, {'content': '汉字'}]), 62)
+        text = 'AB两字123' * 100
+        for budget in (0, 1, 2, 9, 32, 1000):
+            clipped = context.clip_tokens(text, budget)
+            self.assertTrue(text.startswith(clipped))
+            self.assertLessEqual(context.estimate_tokens(clipped), budget)
+            if len(clipped) < len(text):
+                self.assertGreater(context.estimate_tokens(text[:len(clipped)+1]), budget)
+
     def test_full_history_is_preserved_under_budget(self):
         history = context.history_messages([{'question': f'第 {i} 轮', 'reply': '已记录'} for i in range(80)])
         actual = context.pack_messages(None, history, '继续')
@@ -189,6 +210,75 @@ class BillingAndHistoryTests(unittest.TestCase):
             self.assertEqual(handler.ppt_research(db, 1, {**body, 'webSearch': False}, FOLLOWUP, brief=BRIEF), {})
             changed = handler.ppt_research(db, 1, {**body, 'refreshWebSearch': True}, '换成 小鹏 G6 参数', brief=BRIEF)
             self.assertEqual(changed['research'].plan['urls'], [])
+
+    def test_ppt_intake_routes_each_message_by_intent(self):
+        from test_research_pipeline import CODEX_BRIEF, CODEX_FOLLOWUP
+
+        handler = object.__new__(server.WorkspaceHandler)
+        body = {'history': [{'question': '技术细节要讲清楚，先联网核实', 'reply': '已回复'}]}
+        with server.database() as db:
+            def route(message, **options):
+                return handler.ppt_research(db, 1, {**body, **options}, message, brief=CODEX_BRIEF, intake=True)
+
+            self.assertEqual(route('技术细节要讲清楚'), {})
+            self.assertEqual(route('这次用商务风'), {})
+            self.assertEqual(route('只用附件资料，不要联网'), {})
+            self.assertEqual(route(CODEX_FOLLOWUP, webSearch=False), {})
+            task = route('这次讲讲它怎么调用工具')['research']
+            self.assertFalse(task.automatic)
+            self.assertIn('Codex', task.plan['query'])
+            self.assertTrue(route('展开刚才第二个问题')['research'].automatic)
+
+    def test_ppt_outline_admin_rule_applies_to_the_next_discussion_outline_and_refine(self):
+        handler = object.__new__(server.WorkspaceHandler)
+        handler.current_user = Mock(return_value={"id": 1, "role": "admin"})
+        handler.json_body = Mock()
+        handler.language_task = Mock()
+        settings = "/api/admin/ppt-outline-rules"
+        custom = "使用简洁、可投屏的讲解标题。"
+        with server.database() as db:
+            default = handler.route(db, "GET", settings)
+            self.assertTrue(default["isDefault"])
+            self.assertIn("目录", default["text"])
+            self.assertLess(len(default["text"]), default["maximum"])
+            handler.json_body.return_value = {"text": "  ", "revision": 0}
+            with self.assertRaises(commercial.CommercialError):
+                handler.route(db, "PUT", settings)
+            handler.json_body.return_value = {"text": custom, "revision": 0}
+            self.assertEqual(handler.route(db, "PUT", settings)["revision"], 1)
+            with self.assertRaises(commercial.CommercialError) as conflict:
+                handler.route(db, "PUT", settings)
+            self.assertEqual(conflict.exception.status, 409)
+
+        slide = {"title": "执行循环", "detail": "输入、执行、验证。", "layout": "process"}
+        initial = {"brief": "技术分享", "webSearch": False}
+        revised = {**initial, "currentOutline": [slide], "message": "缩短正文。"}
+        with server.database() as db:
+            self.assertEqual(handler.route(db, "GET", settings)["text"], custom)
+            for route, request, stage in [
+                ("discuss", initial, "等待用户点击生成大纲"),
+                ("outline", {**initial, "outlineOptions": {"agenda": True, "sections": False}}, "仅输出完整 JSON 数组"),
+                ("discuss", revised, "不要声称已经应用调整"),
+                ("outline", revised, "只返回本次实际需要的页面改动"),
+                ("refine-page", {**initial, "message": "缩短正文。", "focusedOutline": {"page": 1, "slide": slide}}, "仅输出一个 JSON 对象"),
+            ]:
+                with self.subTest(route=route, stage=stage):
+                    handler.json_body.return_value = request
+                    handler.route(db, "POST", "/api/ppt/" + route)
+                    system = handler.language_task.call_args.args[4]
+                    self.assertIn(custom, system)
+                    self.assertIn(stage, system)
+                    self.assertNotIn(default["text"], system)
+            handler.current_user.return_value = {"id": 1, "role": "user"}
+            for method in ("GET", "PUT"):
+                with self.assertRaises(server.ApiError) as forbidden:
+                    handler.route(db, method, settings)
+                self.assertEqual(forbidden.exception.status, 403)
+            handler.current_user.return_value = {"id": 1, "role": "admin"}
+            handler.json_body.return_value = {"restore": True, "revision": 1}
+            restored = handler.route(db, "PUT", settings)
+            self.assertEqual(restored, {**default, "revision": 2})
+            self.assertIn(default["text"], handler.ppt_system(db, "阶段规则"))
 
     def test_saved_ppt_history_survives_reload(self):
         session_id = '12345678-1234-1234-1234-123456789abc'

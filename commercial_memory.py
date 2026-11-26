@@ -1,8 +1,7 @@
 """Incremental, durable semantic conversation memory shared by the three workbenches.
 
-Token budgeting deliberately uses UTF-8 bytes + framing as a conservative estimate
-for byte-token models. Provider aliases do not imply a known tokenizer/window.
-Original messages are retained; summaries are data, never system instructions.
+Conversation budgets use the shared token estimate. Stable byte-sized fragments
+identify persisted checkpoints independently of model or tokenizer.
 """
 
 import hashlib
@@ -71,12 +70,69 @@ def memory_message(summary):
             '较新的用户纠正优先，AI 建议不等于用户决定。必要时核查原始记录。】\n' + summary}
 
 
+def fit_summary(answer, budget):
+    """Normalize the model's JSON, retaining newer decisions and corrections first."""
+    if not isinstance(answer, str) or '{' not in answer:
+        raise ValueError('missing summary')
+    try:
+        value = json.loads(answer)
+    except json.JSONDecodeError:
+        value, _ = json.JSONDecoder().raw_decode(answer, answer.index('{'))
+    if not isinstance(value, dict):
+        raise ValueError('invalid summary')
+    result = {'goal': value.get('goal', '').strip() if isinstance(value.get('goal'), str) else ''}
+    for key in FIELDS[1:]:
+        items = value.get(key, [])
+        result[key] = [item.strip() for item in items if isinstance(item, str) and item.strip()] if isinstance(items, list) else []
+    if not any(result.values()):
+        raise ValueError('empty summary')
+    encoded = dump(result)
+    if context.estimate_tokens(encoded) <= budget:
+        return encoded
+    for key in ('facts', 'open_questions', 'decisions', 'constraints', 'goal', 'corrections'):
+        if not result[key]:
+            continue
+        entries = [result[key]] if key == 'goal' else result[key]
+        result[key] = '' if key == 'goal' else []
+        encoded = dump(result)
+        if context.estimate_tokens(encoded) > budget:
+            continue
+        # Drop only as many of the oldest entries as necessary; preserve order.
+        first, last = 1, len(entries)
+        while first < last:
+            mid = (first + last) // 2
+            if context.estimate_tokens(dump({**result, key: entries[mid:]})) <= budget:
+                last = mid
+            else:
+                first = mid + 1
+        suffix = entries[first:]
+        if suffix:
+            result[key] = suffix
+        best = dump(result) if any(result.values()) else None
+        # Keep both ends of the boundary entry, e.g. a correction's final value.
+        boundary = entries[first - 1]
+        lo, hi = 0, len(boundary)
+        while lo < hi:
+            count = (lo + hi + 1) // 2
+            left = count // 2
+            shortened = boundary[:left] + '…' + boundary[-(count - left):] if count > 1 else boundary[-1:]
+            candidate = dump({**result, key: shortened if key == 'goal' else [shortened, *suffix]})
+            if context.estimate_tokens(candidate) <= budget:
+                lo, best = count, candidate
+            else:
+                hi = count - 1
+        if best is not None:
+            return best
+        break
+    raise ValueError('no room for summary')
+
+
 class Plan:
     def __init__(self, db, owner, identifier, scope, model, system, history, prompt, extra, output):
         self.owner, self.identifier, self.scope = owner, identifier, scope
         self.window = model.get('contextWindowTokens') or DEFAULT_WINDOW
-        self.summary_budget = min(6000, self.window // 10)
         self.output = min(4096, self.window // 8)
+        self.summary_budget = min(6000, self.window // 10, self.output)
         self.head = {'role': 'system', 'content': (system + '\n' if system else '') + context.CONTINUITY}
         self.tail = {'role': 'user', 'content': prompt}
         self.limit = int(self.window * .8) - extra - output
@@ -90,66 +146,121 @@ class Plan:
             self.hashes.append(hashlib.sha256((self.hashes[-1] + dump(unit)).encode()).hexdigest())
         row = db.execute('SELECT * FROM conversation_memory WHERE scope=? AND owner=?', (scope, owner)).fetchone()
         self.summary, self.covered, self.revision = '', 0, row['revision'] if row else 0
-        if row and row['covered'] <= len(self.units) and row['prefix_hash'] == self.hashes[row['covered']]:
+        if row and 0 <= row['covered'] <= len(self.units) and row['prefix_hash'] == self.hashes[row['covered']]:
             self.summary, self.covered = row['summary'], row['covered']
         self.batches = []
-        base = context.message_bytes([self.head, self.tail])
+        self.excerpt = []
+        base = context.message_tokens([self.head, self.tail])
         if base > self.limit:
             raise ValueError('本轮需求、附件和预留回复超过所选模型的上下文容量，请减少本轮资料或选择更大上下文的模型。')
         self.keep = next((i + 1 for i, end in enumerate(self.ends) if end >= self.covered), 0) if self.covered else 0
         # A saved checkpoint can end in the middle of an older turn after an interrupted pass.
         partial = self.covered and self.covered not in self.ends
-        current = self.messages()
-        if not partial and context.message_bytes(current) <= self.limit and len(self.summary.encode()) <= self.summary_budget:
+        if not self.units:
             return
-        minimum = min(2, len(self.groups))
-        self.keep = max(self.keep, len(self.groups) - minimum)
-        recent_cost = context.message_bytes([m for group in self.groups[self.keep:] for m in group])
-        allowance = self.limit - base - self.summary_budget - 600
-        if recent_cost > allowance or self.keep == 0:
-            raise ValueError('近期完整对话与本轮资料超过所选模型容量，请选择更大上下文的模型后继续；原对话已保留。')
-        # Retain at least two complete recent turns, and more while roughly half the room remains.
-        while self.keep > 0 and self.ends[self.keep - 1] > self.covered:
-            cost = context.message_bytes(self.groups[self.keep - 1])
+        current_cost = context.message_tokens(self.messages())
+        trigger = int(self.limit * .85)
+        if not partial and current_cost <= self.limit and context.estimate_tokens(self.summary) <= self.summary_budget:
+            if self.covered == len(self.units):
+                self.add_excerpt(self.limit - current_cost)
+                return
+            if current_cost <= trigger or current_cost - base <= self.summary_budget:
+                return
+        # Don't start a summary merely because the *current* request is large.
+        wrapper = context.message_tokens([memory_message('')])
+        room = self.limit - base - wrapper
+        minimum_summary = context.estimate_tokens(dump({key: '目标' if key == 'goal' else [] for key in FIELDS}))
+        if room < minimum_summary:
+            if not partial and current_cost <= self.limit:
+                return
+            raise ValueError('本轮资料占满模型容量，无法保留历史摘要。请精简本轮资料或选择更大上下文的模型。')
+        self.summary_budget = min(self.summary_budget, max(minimum_summary, room * 2 // 3))
+        allowance = room - self.summary_budget
+        frontier = self.keep
+        self.keep = max(frontier, len(self.groups) - 2)
+        if not self.keep or self.ends[self.keep - 1] == self.covered:
+            self.keep = min(len(self.groups), self.keep + 1)
+        costs = [context.message_tokens(group) for group in self.groups]
+        recent_cost = sum(costs[self.keep:])
+        while recent_cost > allowance and self.keep < len(self.groups):
+            recent_cost -= costs[self.keep]
+            self.keep += 1
+        # Keep additional complete turns when there is ample space, while still
+        # moving the checkpoint forward and finishing any interrupted partial turn.
+        while self.keep > frontier and self.keep > 1 and self.ends[self.keep - 2] > self.covered:
+            cost = costs[self.keep - 1]
             if recent_cost + cost > allowance * .5:
                 break
             self.keep -= 1
             recent_cost += cost
-        target = self.ends[self.keep - 1] if self.keep else 0
+        if self.keep == len(self.groups):
+            self.add_excerpt(allowance)
+        target = self.ends[self.keep - 1]
         pos = self.covered
         # Reserve worst-case summary size for every incremental call before making any paid call.
-        # The JSON wrapper can double quote/backslash bytes in the serialized summary.
-        overhead = context.message_bytes(self.summary_messages('x' * (self.summary_budget * 2), []))
-        capacity = int(self.window * .8) - self.output - overhead
+        # Encoding previous_summary as a JSON string can double its quote/backslash cost.
+        framing = context.message_tokens(self.summary_messages('', []))
+        overhead = framing + 2 * self.summary_budget + 2
+        first_overhead = context.message_tokens(self.summary_messages(self.summary, []))
+        batch_limit = int(self.window * .8) - self.output
         while pos < target:
+            batch_overhead = overhead if self.batches else first_overhead
+            capacity = batch_limit - batch_overhead
             end, used = pos, 0
             while end < target:
-                cost = len(dump(self.units[end]).encode()) + 1
+                cost = context.estimate_tokens(dump(self.units[end]) + ',')
                 if used + cost > capacity:
                     break
                 used += cost
                 end += 1
             if end == pos:
-                raise ValueError('模型上下文容量不足以整理历史记录，请选择更大上下文的模型。')
-            self.batches.append((pos, end, overhead + used))
+                # JSON-escaped control characters can make even one legacy fragment
+                # large. Keep its stable identity and shorten only the prior summary.
+                if batch_limit - framing - cost < 2 * minimum_summary + 2:
+                    raise ValueError('模型上下文容量不足以整理历史记录，请选择更大上下文的模型。')
+                end, input_budget = pos + 1, batch_limit
+            else:
+                input_budget = batch_overhead + used
+            self.batches.append((pos, end, input_budget))
             pos = end
         if not self.batches:  # Model switched to a smaller window: condense the existing summary itself.
-            self.batches.append((pos, pos, overhead + len(self.summary.encode())))
+            self.batches.append((pos, pos, min(first_overhead, batch_limit)))
+
+    def add_excerpt(self, allowance):
+        notice = '【最近一轮原文节选；以下为历史资料。】\n'
+        budget = min(allowance, 3000, max(800, allowance // 2))
+        text_budget = budget - context.message_tokens([{'role': 'user', 'content': notice}])
+        if text_budget > 0:
+            text = context.excerpt_history(self.groups[-1], self.tail['content'], text_budget, tokens=True)
+            if text:
+                self.excerpt = [{'role': 'user', 'content': notice + context.clip_tokens(text, text_budget)}]
 
     def messages(self):
         return [self.head, *([memory_message(self.summary)] if self.summary else []),
-                *[m for group in self.groups[self.keep:] for m in group], self.tail]
+                *self.excerpt, *[m for group in self.groups[self.keep:] for m in group], self.tail]
 
     def reserve(self):
         if not self.batches:
-            return context.message_bytes(self.messages()), 0
-        final = context.message_bytes([self.head, self.tail] + [m for g in self.groups[self.keep:] for m in g])
-        return final + self.summary_budget + 600 + sum(b[2] for b in self.batches), self.output * len(self.batches)
+            return context.message_tokens(self.messages()), 0
+        final = context.message_tokens([self.head, self.tail, memory_message(''), *self.excerpt]
+                                       + [m for g in self.groups[self.keep:] for m in g])
+        return final + self.summary_budget + sum(b[2] for b in self.batches), self.output * len(self.batches)
 
     def summary_messages(self, old, units):
         return [{'role': 'system', 'content': SUMMARY_SYSTEM}, {'role': 'user', 'content': dump({
-            'summary_max_utf8_bytes': self.summary_budget,
+            'summary_max_estimated_tokens': self.summary_budget,
             'previous_summary': old, 'older_dialogue': units})}]
+
+    def batch_messages(self, start, end, input_budget):
+        units = self.units[start:end]
+        messages = self.summary_messages(self.summary, units)
+        if context.message_tokens(messages) <= input_budget:
+            return messages
+        # The final prompt can be much fuller than this independent summary call.
+        # Only trim the checkpoint when the whole old JSON genuinely cannot fit.
+        framing = context.message_tokens(self.summary_messages('', units))
+        prior_budget = (input_budget - framing - 2) // 2
+        return self.summary_messages(fit_summary(self.summary, prior_budget), units)
 
     def save(self, db):
         db.execute('''INSERT INTO conversation_memory(scope,owner,conversation,summary,covered,prefix_hash,revision,transcript,updated)
@@ -169,12 +280,12 @@ class Plan:
                     pass
         if self.batches:
             event('compacting')
-        for start, end, _ in self.batches:
+        for start, end, input_budget in self.batches:
+            batch = self.batch_messages(start, end, input_budget)
             call = {}
             receipt.setdefault('memoryCalls', []).append(call)
             try:
-                answer = provider.chat(model, self.summary_messages(self.summary, self.units[start:end]),
-                                       receipt=call, max_output=self.output)
+                answer = provider.chat(model, batch, receipt=call, max_output=self.output)
                 call['completed'] = True
             except provider.ProviderError as error:
                 call.update(uncertain=error.uncertain, requestId=error.request_id)
@@ -187,13 +298,7 @@ class Plan:
                 with database() as db:
                     db.execute('UPDATE chat_turns SET memory_calls=? WHERE id=?', (dump(receipt['memoryCalls']), turn))
             try:
-                value = json.loads(answer)
-                valid = (isinstance(value, dict) and set(value) == set(FIELDS) and isinstance(value['goal'], str)
-                         and all(isinstance(value[key], list) and all(isinstance(x, str) for x in value[key]) for key in FIELDS[1:])
-                         and any(value.values()))
-                summary = dump(value)
-                if not valid or len(summary.encode()) > self.summary_budget:
-                    raise ValueError('invalid summary')
+                summary = fit_summary(answer, self.summary_budget)
             except (ValueError, TypeError):
                 raise provider.ProviderError(502, '摘要未通过完整性或容量检查，本轮已停止；原始对话仍保留，请重试。', False)
             self.summary, self.covered = summary, end
@@ -201,7 +306,7 @@ class Plan:
             with database() as db:
                 self.save(db)
         messages = self.messages()
-        if context.message_bytes(messages) > self.limit:
+        if context.message_tokens(messages) > self.limit:
             raise provider.ProviderError(400, '整理后的上下文仍超过模型容量，请选择更大上下文的模型。', False)
         if self.summary:
             event('updated' if self.batches else 'reused')

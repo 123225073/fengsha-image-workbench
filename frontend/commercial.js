@@ -1,6 +1,39 @@
 "use strict";
 
 const workspaceCommercial = (() => {
+  const memoryNotices = new Map();
+
+  function memoryNotice(scope, session) {
+    const notice = memoryNotices.get(scope);
+    const text = notice && notice.owner === account?.id && notice.session === session ? notice.text : "";
+    return `<p class="conversation-memory-notice" data-memory-notice="${scope}" role="status" aria-atomic="true"${text ? "" : " hidden"}>${escape(text || "")}</p>`;
+  }
+
+  function updateMemoryNotice(scope, session, event = null) {
+    const count = event?.coveredFragments;
+    const coverage = Number.isSafeInteger(count) && count > 0 ? `，摘要共覆盖 ${count} 个历史片段` : "";
+    let text = "";
+    if (event) {
+      if (event.state === "compacting") text = "正在整理较早对话，原始记录仍保留。";
+      else if (event.state === "updated") text = `已更新对话摘要${coverage}。原始记录仍保留。`;
+      else if (event.state === "reused") text = `本轮已沿用此前的对话摘要${coverage}。原始记录仍保留。`;
+      else return;
+      memoryNotices.set(scope, {owner: account?.id, session, state: event.state, text});
+    } else {
+      memoryNotices.delete(scope);
+    }
+    const target = document.querySelector(`[data-memory-notice="${scope}"]`);
+    if (target) {
+      target.hidden = !text;
+      target.textContent = text;
+    }
+  }
+
+  function finishMemoryNotice(scope, session) {
+    const notice = memoryNotices.get(scope);
+    if (notice?.state === "compacting" && notice.session === session) updateMemoryNotice(scope, session);
+  }
+
   // Receive and settle the stream immediately; pace only the visible text.
   function revealText(paint) {
     let visible = "", target = "", queue = [], cursor = 0, timer, finish;
@@ -93,6 +126,7 @@ const workspaceCommercial = (() => {
   function syncOwner() {
     const owner = account?.id ?? null;
     if (activeOwner !== owner) {
+      memoryNotices.delete("chat");
       chat.request?.controller.abort();
       admin = adminDefaults();
       activeOwner = owner;
@@ -583,6 +617,7 @@ const workspaceCommercial = (() => {
           <p class="meta commercial-agent-guidance" id="commercial-agent-guidance"${chat.agent ? "" : " hidden"}>${agentGuidance()}</p>
           <div id="commercial-chat-attachments">${attachmentList()}</div>
           <input type="file" id="commercial-chat-file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
+          ${memoryNotice("chat", chat.active)}
           <textarea class="textarea" id="commercial-chat-text" name="text" data-ai-send placeholder="${chatPlaceholder()}" maxlength="12000" required>${escape(chat.draft)}</textarea>
           <div class="row-between"><p id="commercial-chat-notice" class="commercial-notice" role="status">${escape(chat.notice)}</p>
             <div class="row">${button("停止输出", "c-chat-stop", "", "secondary", chat.request ? "" : "hidden")}
@@ -1030,6 +1065,7 @@ const workspaceCommercial = (() => {
     if (!preserveDraft) ++instance.draftRevision;
     const result = await api(`chat/conversations/${encodeURIComponent(id)}`);
     if (chat !== instance || chat.openRevision !== revision || chat.request || account?.id !== activeOwner || ui.route !== "chat") return;
+    if (chat.active !== id) updateMemoryNotice("chat", id);
     chat.active = id;
     chat.messages = result.messages || [];
     chat.plans = result.plans || [];
@@ -1050,6 +1086,7 @@ const workspaceCommercial = (() => {
     ++chat.openRevision;
     ++chat.draftRevision;
     chat.active = "";
+    updateMemoryNotice("chat", "");
     chat.messages = [];
     chat.plans = [];
     chat.jobs.clear();
@@ -1268,6 +1305,7 @@ const workspaceCommercial = (() => {
     let remoteIssue = "";
     let fetchStarted = false;
     instance.request = request;
+    updateMemoryNotice("chat", instance.active);
     instance.notice = agent ? "正在分析请求…" : "";
     ++instance.openRevision;
     drawChat();
@@ -1297,8 +1335,7 @@ const workspaceCommercial = (() => {
         if (chat !== instance || owner !== account?.id) return;
         if (event.type === "error") remoteIssue = event.message || "模型回复失败。";
         if (event.type === "memory") {
-          instance.notice = event.state === "compacting" ? "正在整理较早对话，保留关键决定和纠正…" : "已载入会话摘要，继续回复…";
-          drawChat({thread: false});
+          updateMemoryNotice("chat", instance.active, event);
         }
         if (event.type === "web-search-start") {
           instance.notice = "正在搜索公开资料…";
@@ -1347,6 +1384,7 @@ const workspaceCommercial = (() => {
       reveal.flush();
       assistant.live = false;
       if (chat === instance && owner === account?.id) {
+        finishMemoryNotice("chat", instance.active);
         instance.request = null;
         restoreDraft();
         drawChat();
@@ -1930,6 +1968,9 @@ const workspaceCommercial = (() => {
     chatView,
     searchSources,
     revealText,
+    memoryNotice,
+    updateMemoryNotice,
+    finishMemoryNotice,
     seedChatDraft,
     readStream: parseStream,
     receiveImageJobs,

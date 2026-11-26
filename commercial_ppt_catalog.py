@@ -16,7 +16,8 @@ BUILTIN_NAMES = {"海湾·商务提案", "信号·技术分享", "纸本·研究
                  "莓红·品牌营销", "霓光·未来科技", "电蓝·创意演讲", "长夜·故事分享"}
 CATEGORIES = {"舞台演讲", "商业 PPT", "技术分享 PPT", "学术答辩 PPT", "经营复盘",
               "产品发布", "企业培训", "融资路演", "公益与可持续", "品牌营销"}
-PAGE_TYPES = {"cover", "agenda", "section", "points", "comparison", "process", "closing"}
+BASE_PAGE_TYPES = {"cover", "agenda", "section", "points", "comparison", "process", "closing"}
+PAGE_TYPES = BASE_PAGE_TYPES | {"architecture", "mechanism", "timeline", "data_chart", "matrix", "case_split"}
 
 
 def _text(value, maximum):
@@ -45,9 +46,10 @@ def _metadata(entry):
     if not _colors(colors) or (inner is not None and not _colors(inner)):
         return None
     pages = entry.get("pages")
-    if not isinstance(pages, dict) or not PAGE_TYPES.issubset(pages):
+    if not isinstance(pages, dict) or not BASE_PAGE_TYPES.issubset(pages):
         return None
-    if not all(_text(pages[page], 220) for page in PAGE_TYPES):
+    supplied_pages = PAGE_TYPES.intersection(pages)
+    if not all(_text(pages[page], 220) for page in supplied_pages):
         return None
     keywords = entry.get("keywords", [])
     if not isinstance(keywords, list) or len(keywords) > 20 or not all(_text(word, 25) for word in keywords):
@@ -58,7 +60,7 @@ def _metadata(entry):
         **{field: entry[field].strip() for field in fields},
         "colors": colors,
         "inner": inner,
-        "pages": {page: pages[page].strip() for page in sorted(PAGE_TYPES)},
+        "pages": {page: pages[page].strip() for page in sorted(supplied_pages)},
         "keywords": [word.strip() for word in keywords],
     }
 
@@ -102,4 +104,4 @@ def load_reference_catalog(directory=REFERENCE_ROOT):
 
 EXTRA_STYLES, STYLE_REFERENCES = load_reference_catalog()
 CATALOG_SCRIPT = ("globalThis.workspacePptReferenceCatalog = " +
-                  json.dumps(EXTRA_STYLES, ensure_ascii=True, separators=(",", ":")) + ";\n").encode("utf-8")
+                  json.dumps(EXTRA_STYLES, ensure_ascii=False, separators=(",", ":")) + ";\n").encode("utf-8")

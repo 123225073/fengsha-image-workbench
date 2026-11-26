@@ -409,13 +409,22 @@ const workspacePptTemplates = (() => {
     search.focus();
   }
 
+  const diagramLayouts = {
+    architecture: "按系统层级排列组件，以边界区分职责；用带标签的箭头标明依赖或数据流，在模块交界处标出已确认的接口。",
+    mechanism: "沿输入、处理、输出绘制主链；按已确认的因果或反馈关系连接节点，回路和单向流使用不同线形。",
+    timeline: "用共享时间轴排列资料中已确认的阶段或里程碑；让每个节点对应一次变化，转折点使用强调色。",
+    data_chart: "按数据关系选择折线、柱形或占比图；标出已确认的数值、单位和比较口径，资料缺数时只呈现已知的定性变化。",
+    matrix: "在两条已确认的判断维度上构建交叉矩阵，标出轴向和分界，逐格放置有依据的案例或策略。",
+    case_split: "用一侧展示案例场景或关键操作，另一侧依次标出问题、动作与结果；连线对准场景中的具体位置。",
+  };
+
   function visualGuide(name, layout) {
     const template = byName.get(name) || byName.get(baseName);
     const design = designs[template.family];
     const [background, ink, accent] = design?.inner && layout && !["cover", "section", "closing"].includes(layout)
       ? design.inner : template.colors;
-    return `${template.name}，底色 ${background}，文字色 ${ink}，强调色 ${accent}。${design ?
-      design.type + (design.pages[layout] || design.pages.points) : template.visual}`;
+    const composition = design?.pages[layout] || diagramLayouts[layout] || design?.pages.points || "";
+    return `底色 ${background}，文字色 ${ink}，强调色 ${accent}。${design?.type || template.visual}${composition}`;
   }
 
   function nativeTemplate(name) {

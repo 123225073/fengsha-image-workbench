@@ -26,6 +26,7 @@ import commercial_agent as agent
 import commercial_ecommerce as ecommerce
 import commercial_animation as animation
 import commercial_billing as billing_units
+import commercial_context as chat_context
 import commercial_documents as documents
 import commercial_ppt as ppt_documents
 import commercial_ppt_brief as ppt_brief
@@ -81,6 +82,11 @@ FRONTEND = {
     "/frontend/skills.css": (ROOT / "frontend" / "skills.css", "text/css; charset=utf-8"),
     "/frontend/poster.js": (ROOT / "frontend" / "poster.js", "text/javascript; charset=utf-8"),
     "/frontend/workbench-progress.css": (ROOT / "frontend" / "workbench-progress.css", "text/css; charset=utf-8"),
+    "/frontend/studio-3d.css": (ROOT / "frontend" / "studio-3d.css", "text/css; charset=utf-8"),
+    "/frontend/studio-3d.js": (ROOT / "frontend" / "studio-3d.js", "text/javascript; charset=utf-8"),
+    "/frontend/mockup-3d-engine.js": (ROOT / "frontend" / "mockup-3d-engine.js", "text/javascript; charset=utf-8"),
+    "/frontend/creative-labs.css": (ROOT / "frontend" / "creative-labs.css", "text/css; charset=utf-8"),
+    "/frontend/creative-labs.js": (ROOT / "frontend" / "creative-labs.js", "text/javascript; charset=utf-8"),
     "/frontend/projects.js": (ROOT / "frontend" / "projects.js", "text/javascript; charset=utf-8"),
     "/frontend/auth.css": (ROOT / "frontend" / "auth.css", "text/css; charset=utf-8"),
     "/frontend/auth-prism.webp": (ROOT / "frontend" / "auth-prism.webp", "image/webp"),
@@ -97,6 +103,101 @@ class ApiError(Exception):
     def __init__(self, status, message):
         super().__init__(message)
         self.status = status
+
+
+def ppt_input_limit(db, model_id, max_output, research):
+    try:
+        model = provider.resolve(db, "chat", model_id, "text")
+    except provider.ProviderError:
+        # A completed request can still be replayed after its model is retired.
+        model = {}
+    window = model.get("contextWindowTokens") or commercial.chat_memory.DEFAULT_WINDOW
+    return int(window * .8) - max_output - (web_search.MAX_CONTEXT_TOKENS if research else 0)
+
+
+def ppt_prompt_cost(system, user):
+    return chat_context.message_tokens([
+        {"role": "system", "content": system + "\n" + chat_context.CONTINUITY},
+        {"role": "user", "content": user},
+    ])
+
+
+def ppt_outline_context(pages, target, token_budget, char_budget, warnings, *, pressure_budget):
+    heading = "\n当前逐页大纲（按数组顺序，从第 1 页开始）：\n"
+    full = heading + json.dumps([commercial.outline_page_object(row) for row in pages],
+                                ensure_ascii=False, separators=(",", ":"))
+    if not target or (
+        chat_context.estimate_tokens(full) <= min(pressure_budget, token_budget) and len(full) <= char_budget
+    ):
+        return full
+    rows = []
+    excerpts = []
+    for number, page in enumerate(pages, 1):
+        title, detail, *metadata = page
+        row = {"页号": number, "标题": title, "页型": metadata[0] if metadata else "points"}
+        if len(metadata) > 1:
+            row["章节"] = metadata[1]
+        if abs(number - target) <= 1:
+            row["正文"] = detail
+            if len(metadata) > 2 and isinstance(metadata[2], dict):
+                row.update(metadata[2])
+        else:
+            takeaway = metadata[2].get("keyTakeaway") if len(metadata) > 2 and isinstance(metadata[2], dict) else ""
+            sentence = re.split(r"(?<=[。！？!?])|[\r\n]+|(?<=\.)\s+", (takeaway or detail).strip(), maxsplit=1)[0]
+            excerpts.append((row, sentence))
+        rows.append(row)
+    if excerpts:
+        note = f"本轮已保留第 {target} 页及相邻页全文，其余 {len(excerpts)} 页按标题、页型和可容纳的要点提供。项目中的完整大纲已保留。"
+        # Fit excerpts into the actual remaining window while keeping required rows intact.
+        low, high = 0, 96
+        result = None
+        cap = high
+        while low <= high:
+            for row, sentence in excerpts:
+                excerpt = chat_context.clip_tokens(sentence, cap)
+                row["要点"] = excerpt + ("…" if excerpt and len(excerpt) < len(sentence) else "")
+            compact = "\n" + note + heading + json.dumps(rows, ensure_ascii=False, separators=(",", ":"))
+            if len(compact) <= char_budget and chat_context.estimate_tokens(compact) <= token_budget:
+                result, low = compact, cap + 1
+            else:
+                high = cap - 1
+            cap = (low + high) // 2
+        if result is not None:
+            warnings.append(note)
+            return result
+    if len(full) <= char_budget and chat_context.estimate_tokens(full) <= token_budget:
+        return full
+    raise ApiError(400, "目标页及相邻页全文超过所选模型可用容量，请选择更大上下文的模型或缩短本轮要求。完整大纲已保留。")
+
+
+def ppt_materials(extracted_docs, token_budget, char_budget, warnings):
+    # Share both limits independently. Short sources release their unused share
+    # to later documents, while the final assembly preserves the original order.
+    def shares(costs, budget):
+        remaining = max(0, budget)
+        result = [0] * len(costs)
+        for rank, index in enumerate(sorted(range(len(costs)), key=costs.__getitem__)):
+            grant = min(costs[index], remaining // (len(costs) - rank))
+            result[index] = grant
+            remaining -= grant
+        return result
+
+    labels = [f"【{name}】\n" for name, _ in extracted_docs]
+    overhead = "\n\n".join(labels)
+    char_caps = shares([len(text) for _, text in extracted_docs], char_budget - len(overhead))
+    texts = [text[:cap] for (_, text), cap in zip(extracted_docs, char_caps)]
+    token_caps = shares([chat_context.estimate_tokens(text) for text in texts], token_budget - chat_context.estimate_tokens(overhead))
+    parts, complete = [], True
+    for (name, original), text, label, cap in zip(extracted_docs, texts, labels, token_caps):
+        excerpt = chat_context.clip_tokens(text, cap)
+        if excerpt:
+            parts.append(label + excerpt)
+        if len(excerpt) != len(original):
+            complete = False
+            warnings.append(f"{name}：已提取 {len(original):,} 字，按本轮容量纳入前 {len(excerpt):,} 字。")
+    if parts and complete:
+        warnings.insert(0, f"已完整读取 {len(parts)} 份资料的已提取文本，共 {sum(map(len, texts)):,} 字。")
+    return "\n\n".join(parts)
 
 
 class LocalAssetStore:
@@ -292,17 +393,31 @@ def validated_workspace(value):
 
 
 def update_workspace(db, user, payload):
-    if payload.get("revision") != user["revision"]:
-        raise ApiError(409, "同一账号的工作区已在另一页面更新，请刷新后继续。")
+    if "ownerId" in payload and payload["ownerId"] != user["id"]:
+        raise ApiError(409, "浏览器已切换账号。请下载本页草稿，再重新登录原账号。")
     value = payload.get("workspace")
     workspace = validated_workspace(value)
+    if payload.get("revision") != user["revision"]:
+        # The preceding PUT may already have committed when its response was lost.
+        if (type(payload.get("revision")) is int and payload["revision"] < user["revision"]
+                and value == json.loads(user["workspace"])):
+            return user["revision"]
+        raise ApiError(409, "同一账号的工作区已在另一页面更新。")
     project_id = value.get("activeProjectId")
     if project_id and not projects.owned_ppt_project(db, user["id"], project_id):
         raise ApiError(409, "此 PPT 项目已删除，请刷新后继续。")
+    if workspace == user["workspace"]:
+        return user["revision"]
     changed = db.execute("UPDATE users SET workspace = ?, revision = revision + 1 WHERE id = ? AND revision = ?",
                          (workspace, user["id"], user["revision"]))
     if not changed.rowcount:
         raise ApiError(409, "同一账号的工作区已在另一页面更新，请刷新后继续。")
+    return user["revision"] + 1
+
+
+def check_submission_owner(body, user_id):
+    if "ownerId" in body and body["ownerId"] != user_id:
+        raise ApiError(409, "浏览器已切换账号，本次任务未提交。请重新登录原账号。")
 
 
 def image_signature(data, mime):
@@ -315,7 +430,7 @@ def image_signature(data, mime):
 
 
 class WorkspaceHandler(BaseHTTPRequestHandler):
-    server_version = "FengshaWorkspace/1.3.13"
+    server_version = "FengshaWorkspace/1.5.2"
 
     def do_GET(self):
         self.dispatch("GET")
@@ -342,12 +457,13 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
                 return
             if method == "GET" and path in FRONTEND:
                 file, mime = FRONTEND[path]
-                self.send_bytes(200, file.read_bytes(), mime)
+                self.send_public_asset(file.read_bytes(), mime)
                 return
             if method == "GET" and path == "/frontend/ppt-reference-catalog.js":
-                self.send_bytes(200, CATALOG_SCRIPT, "text/javascript; charset=utf-8")
+                self.send_public_asset(CATALOG_SCRIPT, "text/javascript; charset=utf-8")
                 return
-            network_route = path in {"/api/prompts/suggest", "/api/poster/advisor", "/api/ppt/outline", "/api/ppt/discuss", "/api/ppt/revise-slide", "/api/admin/connections/discover",
+            network_route = path in {"/api/prompts/suggest", "/api/poster/advisor", "/api/poster/ideate", "/api/labs/plan", "/api/ppt/outline", "/api/ppt/discuss",
+                                     "/api/ppt/refine-page", "/api/ppt/revise-slide", "/api/admin/connections/discover",
                                      "/api/image-tools/extract_image_text/execute", "/api/animations/compose",
                                      "/api/ppt/verify-text"} or bool(
                 re.fullmatch(r"/api/admin/(?:models/[^/]+/probe|connections/[^/]+/discover)", path))
@@ -404,12 +520,23 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
             raise ApiError(400, "请求格式不正确。")
         return value
 
-    def send_bytes(self, status, data, mime, extra=None):
+    def send_public_asset(self, data, mime):
+        etag = '"' + hashlib.sha256(data).hexdigest() + '"'
+        validators = {tag.strip().removeprefix("W/") for tag in self.headers.get("If-None-Match", "").split(",")}
+        if etag in validators or "*" in validators:
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            return
+        self.send_bytes(200, data, mime, {"ETag": etag}, cache_control="no-cache")
+
+    def send_bytes(self, status, data, mime, extra=None, *, cache_control="no-store"):
         self.send_response(status)
         self.send_header("Content-Type", mime)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", cache_control)
         if extra:
             for key, value in extra.items():
                 self.send_header(key, value)
@@ -447,7 +574,8 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
 
     def session_data(self, db, user):
         result = {"user": None, "localMail": not bool(os.environ.get("FENGSHA_SMTP_HOST")),
-                  "needsAdmin": not db.execute("SELECT 1 FROM users WHERE role = 'admin'").fetchone()}
+                  "needsAdmin": not db.execute("SELECT 1 FROM users WHERE role = 'admin'").fetchone(),
+                  "ocrAvailable": documents.ocr_available()}
         if user:
             result.update(user=profile(db, user), workspace=json.loads(user["workspace"]),
                           ledger=wallet(db, user["id"]), spent=settled_usage(db, user["id"]))
@@ -543,10 +671,10 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
             if payload.get("revision") != user["revision"]:
                 raise ApiError(409, "工作区已在另一页面更新，请刷新后再切换海报项目。")
             workspace = projects.switch_poster(db, user_id, json.loads(user["workspace"]), payload.get("open", ""))
-            update_workspace(db, user, {"revision": user["revision"], "workspace": workspace})
+            revision = update_workspace(db, user, {"revision": user["revision"], "workspace": workspace})
             draft = {"document": workspace["poster"], "uploads": {key: value for key, value in workspace["uploads"].items()
                      if key in projects.SCOPE_UPLOADS["poster"]}}
-            return {"projects": projects.poster_history(db, user_id), "draft": draft, "revision": user["revision"] + 1}
+            return {"projects": projects.poster_history(db, user_id), "draft": draft, "revision": revision}
         ppt_sessions = re.fullmatch(r"/api/ppt/sessions/(standalone|[a-f0-9]{32})", path)
         if ppt_sessions and method in ("GET", "POST"):
             project_id = "" if ppt_sessions[1] == "standalone" else ppt_sessions[1]
@@ -555,20 +683,22 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
                 raise ApiError(409, "工作区已在另一页面更新，请刷新后再切换 PPT 对话。")
             return projects.ppt_session(db, user_id, project_id, payload)
         if method == "PUT" and path == "/api/workspace":
-            update_workspace(db, user, self.json_body(4 * 1024 * 1024))
-            return {"revision": user["revision"] + 1}
+            return {"revision": update_workspace(db, user, self.json_body(4 * 1024 * 1024))}
         if method == "GET" and path == "/api/image-tools":
             return {"tools": image_tools.tool_definitions()}
         tool = re.fullmatch(r"/api/image-tools/([a-z][a-z_]{0,40})/(quote|execute)", path)
         if method == "POST" and tool:
             body = self.json_body()
+            check_submission_owner(body, user_id)
             if tool[2] == "quote":
                 return image_tools.quote(db, user_id, tool[1], body.get("arguments"), store=self.server.assets)
             result = image_tools.execute(db, self.server.assets, user_id, tool[1], body.get("arguments"),
                                          body.get("requestId"), body.get("expectedPrice"), context=body.get("context"))
             return {**result, **self.wallet_data(db, user_id)}
         if path == "/api/jobs" and method == "POST":
-            return {**commercial.submit_jobs(db, user_id, self.json_body()), **self.wallet_data(db, user_id)}
+            body = self.json_body(4 * 1024 * 1024)
+            check_submission_owner(body, user_id)
+            return {**commercial.submit_jobs(db, user_id, body), **self.wallet_data(db, user_id)}
         if path == "/api/jobs" and method == "GET":
             return {"jobs": self.jobs_snapshot(db, user_id, self.tracks_hidden_jobs())}
         if path == "/api/jobs/events" and method == "GET":
@@ -679,6 +809,88 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
                 if method == "GET":
                     result["plans"] = agent.plans_for(db, user_id, chat[1])
                 return result
+        if method == "POST" and path == "/api/labs/plan":
+            body = self.json_body(2 * 1024 * 1024)
+            mode = body.get("mode")
+            if mode not in ("sticker", "storyboard"):
+                raise ApiError(400, "创意策划模式无效。")
+            prompt_text = commercial.text(body.get("message", ""), "策划需求", 4000)
+            raw_history = body.get("history") if isinstance(body.get("history"), list) else []
+            history_lines = []
+            for turn in raw_history[-10:]:
+                if isinstance(turn, dict) and turn.get("text"):
+                    role_label = "用户" if turn.get("role") == "user" else "策划师"
+                    history_lines.append(f"{role_label}：{str(turn.get('text'))[:600]}")
+            convo = ("\n".join(history_lines) + f"\n用户：{prompt_text}").strip()
+            # 构造符合 language_task 校验规范的干净请求体（每次独立 session_id，彻底避免僵尸 running 锁）
+            chat_model = dict(provider.resolve(db, "chat", body.get("modelId"), "text"))
+            plan_session = f"labs-{secrets.token_hex(6)}"
+            task_body = {
+                "requestId": str(body.get("requestId") or f"labs-plan-{secrets.token_hex(8)}")[:80],
+                "modelId": chat_model["id"],
+                "tokenRates": chat_model["tokenRates"],
+            }
+
+            if mode == "sticker":
+                force_plan = bool(body.get("forcePlan"))
+                sys_prompt = (
+                    "你是专业微信表情包策划总监，严格遵循内置「微信表情包设计 Skill」规范："
+                    + ecommerce.SKILLS["sticker"][1] + ecommerce.SHOT_RULES["sticker"][1]
+                    + '请严格只输出一个 JSON 对象（不要 markdown 代码块包裹，不要额外文字），格式为：'
+                    '{"ready": true或false, "reply": "自然、专业的中文沟通回复", "suggestions": ["可选快捷回复1", "可选快捷回复2"], '
+                    '"styleNote": "整体画风与质感要求", "cells": [{"caption": "2-5字短文案", "action": "具体夸张动作、道具与微表情描述"}]}。'
+                    + ("用户已要求直接生成完整方案，必须设 ready=true 并输出完整的 9 项 cells。" if force_plan else
+                       "判断规则：如果用户描述非常模糊（例如只说了‘做个表情包’、‘帮我设计一下’而未说明受众/主题/情绪方向），设 ready=false，在 reply 中用轻松友好的语气提出 1~2 个关键澄清问题，并在 suggestions 中提供 3 个可直接点击的灵感方向，cells 留空数组；"
+                       "如果用户已经给出明确主题、人设、场景或风格（或已补充回复），设 ready=true，在 reply 中简短总结设计亮点，并输出正好 9 项高传播力、情绪互补的 cells。")
+                )
+                def parse_sticker(raw):
+                    try:
+                        parsed = commercial.parse_json_object(raw)
+                    except Exception:
+                        return {
+                            "ready": False,
+                            "reply": str(raw or "").strip() or "已收到您的想法，请再补充一下想要的主题或风格~",
+                            "suggestions": ["打工人日常吐槽", "甜酷高情商社交", "暴富好运锦鲤"],
+                            "styleNote": "Q版潮玩萌趣，纯白干净背景，线条清晰",
+                            "cells": []
+                        }
+                    cells = []
+                    for item in (parsed.get("cells") or [])[:9]:
+                        if isinstance(item, dict):
+                            cells.append({
+                                "caption": str(item.get("caption") or "").strip()[:12],
+                                "action": str(item.get("action") or "").strip()[:120]
+                            })
+                    return {
+                        "ready": bool(parsed.get("ready")) and len(cells) >= 9,
+                        "reply": str(parsed.get("reply") or "已为您整理表情包企划方案。").strip(),
+                        "suggestions": [str(s).strip()[:40] for s in (parsed.get("suggestions") or [])[:4] if str(s).strip()],
+                        "styleNote": str(parsed.get("styleNote") or "Q版潮玩萌趣，纯白干净背景，线条清晰").strip()[:120],
+                        "cells": cells
+                    }
+                return self.language_task(db, user_id, task_body, convo, sys_prompt, "表情包 Skill 策划", "plan", parse_sticker, session_id=plan_session)
+
+            count = 9 if int(body.get("count", 9) or 9) == 9 else 4
+            sys_prompt = (
+                f"你是好莱坞级电影分镜导演。请将用户的故事灵感拆解为严格 {count} 格连续的电影分镜脚本，保证同一主角连贯、起承转合完整、景别富于变化（远景/中景/特写/仰拍/俯拍交错）。"
+                '只输出一个 JSON 对象：{"reply": "简短导演阐述", "frames": [{"shot": "景别如特写/远景", "desc": "25-60字具体画面动作、光影与情绪描述"}]}，'
+                f'frames 数组必须正好包含 {count} 项。'
+            )
+            def parse_story(raw):
+                parsed = commercial.parse_json_object(raw)
+                frames = []
+                for item in (parsed.get("frames") or [])[:count]:
+                    if isinstance(item, dict):
+                        frames.append({
+                            "shot": str(item.get("shot") or "中景").strip()[:16],
+                            "desc": str(item.get("desc") or "").strip()[:160]
+                        })
+                return {
+                    "reply": str(parsed.get("reply") or f"已为您拆解为 {len(frames)} 格电影分镜脚本。").strip(),
+                    "frames": frames
+                }
+            return self.language_task(db, user_id, task_body, convo, sys_prompt, "电影分镜 AI 拆解", "plan", parse_story, session_id=plan_session)
+
         if method == "POST" and path == "/api/poster/advisor":
             body = self.json_body(4 * 1024 * 1024)
             mode = body.get("mode")
@@ -726,6 +938,41 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
                 'formats 是尺寸 ID 数组，从给定目录中按渠道选择，尊重用户明确选择的尺寸。',
                 "海报设计方案", "advice", commercial.poster_advisor_result, visual_references=visuals,
                 research=research, research_instruction=web_search.POSTER_INSTRUCTION, session_id=session_id)
+        if method == "POST" and path == "/api/poster/ideate":
+            body = self.json_body(2 * 1024 * 1024)
+            references = commercial.poster_reference_assets(db, user_id, body)
+            visuals = (self.server.assets, references) if references else ()
+            topic = commercial.text(body.get("topic", ""), "海报主题", 500, 0)
+            style_name = commercial.text(body.get("styleName", ""), "视觉风格", 60, 0)
+            format_name = commercial.text(body.get("formatName", ""), "海报用途", 60, 0)
+            if not topic and not references:
+                raise ApiError(400, "请先上传产品图或输入一点主题想法。")
+            fields = {
+                "用户主题或想法": topic or "请根据附带的产品图自动策划一张有商业吸引力的中文海报",
+                "目标风格": style_name or "促销大促",
+                "投放用途": format_name or "小红书 / 社媒竖版海报",
+                "已附参考图": [label for label, _ in references],
+            }
+            def parse_ideate(reply):
+                data = commercial._extract_json_payload(reply, (dict,))
+                if not isinstance(data, dict):
+                    raise commercial.CommercialError(422, "AI 返回的海报文案格式无法识别，请重试。")
+                return {
+                    "title": commercial.text(data.get("title", ""), "主标题", 30, 0),
+                    "subtitle": commercial.text(data.get("subtitle", ""), "副标题", 40, 0),
+                    "date": commercial.text(data.get("date", ""), "角标信息", 32, 0),
+                    "prompt": commercial.text(data.get("prompt", ""), "画面设计描述", 1200, 0),
+                }
+            sys_prompt = (
+                "你是资深商业平面设计师与营销文案策划。请结合产品图（若有）与用户主题，一次性规划出可直接出大片的中文商业海报方案。\n"
+                "只输出一个合法的 JSON 对象，包含 4 个字符串字段：title、subtitle、date、prompt。\n"
+                "- title：6~14字极具商业吸引力的中文主标题（直击品类与体验价值，高级不土味）。\n"
+                "- subtitle：8~24字核心卖点或副标题（可包含2~3个用·分隔的质感关键词，不编造具体虚假售价或认证编号）。\n"
+                "- date：4~16字活动标签/角标短语（如“新品首发 · 限时礼遇”“春季焕新季”）。\n"
+                "- prompt：120~260字极具画面感的商业海报视觉设计描述，包含具体的场景环境、前景/中景道具搭配、灯光色彩氛围、主体角度与平面排版层次，让生图模型能直接画出内容丰富、高级感十足的商业成品海报（不要写干巴巴的规则禁令）。"
+            )
+            return self.language_task(db, user_id, body, json.dumps(fields, ensure_ascii=False),
+                sys_prompt, "海报 AI 帮写文案", "idea", parse_ideate, visual_references=visuals)
         if method == "POST" and path == "/api/prompts/suggest":
             body = self.json_body()
             prompt = commercial.text(body.get("prompt"), "画面描述", 3000)
@@ -764,7 +1011,7 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
             visuals = ()
             profile = {
                 "svg": "本次是矢量图。按使用场合说明几何轮廓、留白、配色、线宽和小尺寸可读性。优先简洁的封闭图形与少量实色，避免照片质感和复杂纹理。写视觉描述，不输出 SVG、代码或渲染参数。",
-                "poster": "本次是海报主视觉。明确主体与投放用途，区分产品主图和风格参考，指定信息层次、安全留白和可读背景，不擅自生成价格、卖点、标志或二维码。",
+                "poster": "本次是高转化商业海报设计。请描绘极具视觉冲击力的完整海报：包含精美的环境场景与氛围道具、高级商业布光与景深、清晰的大标题与卖点标签视觉排版层次、丰富的色彩质感与装饰细节，避免画面空洞单调。保持产品主图的外观结构真实不走样，不编造虚假价格数字或认证编号。",
             }.get(mode, "")
             if mode == "poster":
                 shot = body.get("posterShot", "campaign")
@@ -795,7 +1042,7 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
                 "风格": commercial.text(body.get("style", ""), "风格", 1200, 0),
                 "已确认标题": commercial.text(body.get("title"), "页标题", 120),
                 "已确认内容": commercial.text(body.get("detail", ""), "页内容", 2000, 0),
-                "当前生图提示词": commercial.text(body.get("prompt", ""), "当前提示词", 4500, 0),
+                "当前生图提示词": commercial.text(body.get("prompt", ""), "当前提示词", 16000, 0),
                 "本页修改要求": commercial.text(body.get("change"), "修改要求", 1000),
             }
             brief = commercial.text(body.get("brief", ""), "汇报要求", 6000, 0)
@@ -812,8 +1059,49 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
                 "PPT 单页提示词", "prompt", lambda reply: reply.strip()[:4500], session_id=session_id,
                 **self.ppt_research(db, user_id, body, fields["本页修改要求"],
                                     brief=brief or fields["已确认标题"], session_id=session_id))
+        if method == "POST" and path == "/api/ppt/refine-page":
+            body = self.json_body(4 * 1024 * 1024)
+            include_citations = body.get("showCitations") is True
+            focus = body.get("focusedOutline")
+            if not isinstance(focus, dict) or type(page := focus.get("page")) is not int or not 1 <= page <= ppt_documents.MAX_OUTPUT_SLIDES:
+                raise ApiError(400, "所选大纲页无效，请重新选择。")
+            slide = commercial.outline_result(json.dumps([focus.get("slide")], ensure_ascii=False))[0]
+            topic = commercial.text(body.get("brief", ""), "汇报主题", 360, 0)
+            nearby = commercial.text(focus.get("nearby", ""), "相邻页标题", 320, 0)
+            turn = commercial.text(body.get("message", ""), "本次补充", 3000)
+            project_id = projects.ppt_session_scope(db, user_id, body.get("projectId", ""))
+            session_id = commercial.text(body.get("sessionId", ""), "PPT 对话编号", 36, 0)
+            if session_id and not projects.PPT_SESSION_ID.fullmatch(session_id):
+                raise ApiError(400, "PPT 对话编号不正确。")
+            session_id = f"{project_id}:{session_id}" if project_id or session_id else ""
+            model_input = (f"第 {page} 页\n主题：{topic}\n相邻页标题：{nearby}\n"
+                           f"当前页（已确认内容及图示规划）：{json.dumps(commercial.outline_page_object(slide), ensure_ascii=False)}\n本轮要求：{turn}")
+            research = self.ppt_research(db, user_id, body, turn, brief=topic, session_id=session_id)
+            system = self.ppt_system(db, ppt_brief.REFINE_PAGE_PROMPT + ppt_brief.slide_citation_instruction(include_citations))
+            warnings = []
+            if body.get("currentOutline") is not None:
+                pages = commercial.outline_result(json.dumps(body["currentOutline"], ensure_ascii=False),
+                                                  max_pages=ppt_documents.MAX_OUTPUT_SLIDES)
+                if page > len(pages) or pages[page - 1] != slide:
+                    raise ApiError(400, "所选页与当前大纲不一致，请重新选择。")
+                model_input = f"第 {page} 页\n主题：{topic}\n本轮要求：{turn}"
+                limit = ppt_input_limit(db, body.get("modelId"), 3072, research)
+                fixed_cost = ppt_prompt_cost(system, model_input)
+                model_input += ppt_outline_context(
+                    pages, page, limit - fixed_cost, commercial.MAX_WORKBENCH_PROMPT_CHARS - len(model_input),
+                    warnings, pressure_budget=int(limit * .7) - fixed_cost)
+            return self.language_task(db, user_id, body, model_input, system,
+                "PPT 单页大纲", "refinement", lambda reply: commercial.focused_outline_result(
+                    reply, page, include_citations=include_citations, previous_slide=slide),
+                max_output=3072, session_id=session_id, warnings=warnings, **research)
         if method == "POST" and path in {"/api/ppt/outline", "/api/ppt/discuss"}:
             body = self.json_body(4 * 1024 * 1024)
+            include_citations = body.get("showCitations") is True
+            outline_options = body.get("outlineOptions")
+            if outline_options is not None and (not isinstance(outline_options, dict) or
+                    "agenda" not in outline_options or (outline_options["agenda"] is not None and
+                    type(outline_options["agenda"]) is not bool) or type(outline_options.get("sections")) is not bool):
+                raise ApiError(400, "目录与章节选项无效，请重新选择。")
             brief = commercial.text(body.get("brief", ""), "汇报要求", 6000, 0)
             asset_ids = body.get("assetIds", [body["assetId"]] if body.get("assetId") else [])
             if not isinstance(asset_ids, list) or len(asset_ids) > documents.MAX_PPT_ATTACHMENTS or any(not isinstance(key, str) for key in asset_ids):
@@ -824,17 +1112,16 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
             discussion = path.endswith("/discuss")
             current_outline = body.get("currentOutline")
             target_page = body.get("targetPage")
-            confirmed = ""
+            validated = None
             if current_outline is not None:
                 validated = commercial.outline_result(json.dumps(current_outline, ensure_ascii=False), max_pages=ppt_documents.MAX_OUTPUT_SLIDES)
-                confirmed = "\n当前逐页大纲（按数组顺序，从第 1 页开始）：\n" + json.dumps(validated, ensure_ascii=False)
             scope_note = ""
             if target_page is not None:
-                if not confirmed or type(target_page) is not int or not 1 <= target_page <= len(validated):
+                if not validated or type(target_page) is not int or not 1 <= target_page <= len(validated):
                     raise ApiError(400, "所选大纲页无效，请重新选择。")
                 scope_note = f"\n本轮仅允许修改原大纲第 {target_page} 页。其他页面仅作为上下文。"
                 scope_note += "单页沟通仅修改本页，增删或移动请使用整稿沟通。"
-            if discussion and not confirmed and (replacement := web_search.ppt_replacement_topic(turn)):
+            if discussion and not validated and (replacement := web_search.ppt_replacement_topic(turn)):
                 brief, transcript = replacement, ""
                 body = {**body, "history": [], "searchQuestions": [], "evidenceTurnIds": []}
             project_id = projects.ppt_session_scope(db, user_id, body.get("projectId", ""))
@@ -844,16 +1131,17 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
             if project_id or session_id:
                 session_id = f"{project_id}:{session_id}"
             research = self.ppt_research(db, user_id, body, turn if discussion else "", brief=brief,
-                                         outline=not discussion, session_id=session_id)
+                                         outline=not discussion, intake=discussion and not validated,
+                                         session_id=session_id)
             template_guide = commercial.text(body.get("templateGuide", ""), "模板结构参考", 300, 0)
             template_asset = body.get("templateAssetId", "")
             if template_asset and template_asset not in asset_ids:
                 raise ApiError(400, "请从已添加的资料中选择参考模板。")
             requirements = ppt_brief.requirements_text(body.get("requirements"))
-            materials = []
             warnings = []
             include_template_agenda = False
-            budget = max(0, 11000 - len(brief) - len(transcript) - len(turn)) // max(1, len(asset_ids))
+            max_output_tokens = 4096 if discussion else 12288
+            extracted_docs = []
             for key in dict.fromkeys(asset_ids):
                 asset = commercial.owned_asset(db, user_id, key)
                 name = asset["name"][:72]
@@ -863,38 +1151,62 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
                     name = "用户指定的参考模板 · " + name
                 try:
                     data = self.server.assets.read(asset["id"])
-                    material = (documents.recognize_image_text(data) if asset["mime"].startswith("image/")
-                                else documents.extract_document(asset["name"], data))
+                    extracted = (documents.recognize_image_text(data) if asset["mime"].startswith("image/")
+                                 else documents.extract_document(asset["name"], data))
                 except documents.DocumentError as error:
                     warnings.append(f"{name}：{error}")
                     continue
-                if material.strip():
-                    if key == template_asset and ppt_brief.template_has_agenda(material):
+                if extracted.strip():
+                    if key == template_asset and ppt_brief.template_has_agenda(extracted):
                         include_template_agenda = True
-                    if len(material) + len(name) + 5 > budget:
-                        warnings.append(f"{name}：本轮只使用资料节选。")
-                    materials.append(f"【{name}】\n{material[:max(0, budget - len(name) - 5)]}")
+                    extracted_docs.append((name, extracted))
                 else:
                     warnings.append(f"{name}：未提取到文字。")
-            material = "\n\n".join(materials)
             if include_template_agenda:
                 template_guide += " 用户指定的参考模板含目录页，使用本次汇报内容填写目录。"
+            if discussion:
+                instructions = ppt_brief.REFINE_DISCUSSION_PROMPT if validated else ppt_brief.DISCUSSION_PROMPT
+            else:
+                instructions = ppt_brief.REFINE_OUTLINE_PROMPT if validated else ppt_brief.OUTLINE_PROMPT
+                if validated:
+                    parse = lambda reply: commercial.outline_changes(reply, len(validated), target_page=target_page,
+                        include_citations=include_citations, previous_rows=validated)
+                elif outline_options is not None:
+                    if outline_options["agenda"] is None:
+                        outline_options = {**outline_options, "agenda": include_template_agenda}
+                    instructions += ppt_brief.outline_structure_instruction(outline_options)
+                    parse = lambda reply: commercial.planned_outline_result(reply, outline_options, include_citations=include_citations)
+                else:
+                    parse = lambda reply: commercial.outline_result(reply, include_agenda=include_template_agenda, include_citations=include_citations)
+                instructions += ppt_brief.slide_citation_instruction(include_citations)
+            system = self.ppt_system(db, instructions)
+            prefix = (f"详细度：{str(body.get('level',''))[:20]}\n风格：{str(body.get('style',''))[:30]}\n"
+                      f"模板结构参考：{template_guide}\n用户填写的汇报要求：\n{requirements}\n需求：{brief}\n沟通记录：\n{transcript}\n资料：\n")
+            suffix = f"{scope_note}\n本轮补充：{turn}"
+            limit = ppt_input_limit(db, body.get("modelId"), max_output_tokens, research)
+            confirmed = ""
+            if validated:
+                source_tokens = sum(chat_context.estimate_tokens(text) for _, text in extracted_docs)
+                fixed_cost = ppt_prompt_cost(system, prefix + suffix)
+                confirmed = ppt_outline_context(validated, target_page, limit - fixed_cost,
+                    commercial.MAX_WORKBENCH_PROMPT_CHARS - len(prefix + suffix), warnings,
+                    pressure_budget=int(limit * .7) - fixed_cost - source_tokens)
+            fixed = prefix + confirmed + suffix
+            # Leave room for conversation memory when a long attachment accompanies a follow-up.
+            history_cost = chat_context.message_tokens(chat_context.history_messages((history or [])[-2:]))
+            headroom = min(max(0, limit // 4), history_cost + 6500) if history else 0
+            material = ppt_materials(extracted_docs, limit - ppt_prompt_cost(system, fixed) - headroom,
+                                     commercial.MAX_WORKBENCH_PROMPT_CHARS - len(fixed), warnings)
             if not (brief or material or turn or transcript or confirmed):
                 raise ApiError(400, "请提供汇报需求或包含可提取文字的附件。")
-            model_input = (f"详细度：{str(body.get('level',''))[:20]}\n风格：{str(body.get('style',''))[:30]}\n"
-                           f"模板结构参考：{template_guide}\n用户填写的汇报要求：\n{requirements}\n需求：{brief}\n沟通记录：\n{transcript}\n资料：\n{material}{confirmed}{scope_note}\n本轮补充：{turn}")
+            model_input = prefix + material + confirmed + suffix
             if discussion:
-                return self.language_task(db, user_id, body, model_input,
-                    ppt_brief.REFINE_DISCUSSION_PROMPT if confirmed else ppt_brief.DISCUSSION_PROMPT,
+                return self.language_task(db, user_id, body, model_input, system,
                     PPT_DISCUSSION, "reply", lambda reply: reply.strip(), warnings=warnings,
                     session_id=session_id, **research)
-            return self.language_task(db, user_id, body, model_input,
-                ppt_brief.REFINE_OUTLINE_PROMPT if confirmed else ppt_brief.OUTLINE_PROMPT,
-                "PPT 大纲", "changes" if confirmed else "outline",
-                (lambda reply: commercial.outline_changes(reply, len(validated), target_page=target_page)) if confirmed else
-                (lambda reply: commercial.outline_result(reply, include_agenda=include_template_agenda)),
-                max_output=12288, warnings=warnings,
-                session_id=session_id, **research)
+            return self.language_task(db, user_id, body, model_input, system,
+                "PPT 大纲", "changes" if validated else "outline", parse,
+                max_output=max_output_tokens, warnings=warnings, session_id=session_id, **research)
         if method == "POST" and path == "/api/ppt/export":
             payload = self.json_body()
             db.commit()
@@ -902,7 +1214,11 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
             export_metadata = {}
             content = commercial.export_ppt(db, self.server.assets, user_id, payload,
                                             image_only_pages=image_only_pages, review_pages=review_pages, export_metadata=export_metadata)
-            name = "演示文稿-原生可编辑.pptx" if payload.get("format") == "native" else "演示文稿-文字可编辑.pptx" if payload.get("editable") else "演示文稿-原图版.pptx"
+            name = {"native": "演示文稿-大纲排版.pptx", "editable": "演示文稿-保留画面文字可编辑.pptx",
+                    "image": "演示文稿-原图版.pptx"}[export_metadata["mode"]]
+            if export_metadata["mode"] == "editable" and image_only_pages:
+                name = ("演示文稿-原图版.pptx" if len(image_only_pages) == export_metadata["slides"]
+                        else "演示文稿-文字与原图混合版.pptx")
             self.send_bytes(200, content, "application/vnd.openxmlformats-officedocument.presentationml.presentation",
                             {"Content-Disposition": commercial.disposition(name),
                              "X-PPT-Image-Only-Pages": ",".join(map(str, image_only_pages)),
@@ -977,7 +1293,10 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
         self.wfile.write((json.dumps(value, ensure_ascii=False) + "\n").encode("utf-8"))
         self.wfile.flush()
 
-    def ppt_research(self, db, owner, body, message, *, brief="", outline=False, session_id=""):
+    def ppt_system(self, db, instructions):
+        return ppt_brief.editorial_system(instructions, agent.load_rule(db, agent.PPT_OUTLINE_RULE)["text"])
+
+    def ppt_research(self, db, owner, body, message, *, brief="", outline=False, intake=False, session_id=""):
         mode = body.get("webSearch")
         if mode is False:
             return {}
@@ -988,12 +1307,13 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
             raise ApiError(400, "PPT 搜索补充记录格式不正确。")
         questions = [commercial.text(value, "PPT 搜索补充", 12000, 0) for value in questions]
         brief, questions = web_search.ppt_research_context(brief, questions)
-        intent = web_search.ppt_requested((message,) if message else (*reversed(questions), brief))
-        if intent is None:
+        intent = web_search.ppt_requested((message or brief,))
+        if intent is None and not intake:
             intent = web_search.ppt_requested((*reversed(questions), brief))
         if intent is False and not search_now:
             return {}
-        query = web_search.ppt_search_query(brief, message, questions)
+        plan = research_tools.build_plan(brief, message, questions)
+        query = plan['query']
         research_id = commercial.text(body.get("researchId", ""), "PPT 研究记录号", 80, 0)
         turn_ids = body.get("evidenceTurnIds", [])
         if not isinstance(turn_ids, list) or len(turn_ids) > 4 or any(
@@ -1001,7 +1321,12 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
         ):
             raise ApiError(400, "PPT 来源记录格式不正确。")
         sources = {}
-        fresh = not outline and (search_now or mode is True or intent is True)
+        current = message or (brief if not questions else '')
+        presentation = intake and research_tools.presentation_only(current)
+        if presentation and mode is not True and not search_now:
+            return {}
+        needs_facts = intake and bool(research_tools.fact_focus(current))
+        fresh = not outline and (search_now or mode is True or intent is True or intake and not presentation)
         if research_id and query and turn_ids and not fresh and not web_search.ppt_topic_changed(message):
             conversation = commercial.workbench_conversation(owner, PPT_DISCUSSION, session_id)
             for turn in dict.fromkeys(turn_ids):
@@ -1013,15 +1338,21 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
                 evidence = json.loads(row["web_search"])
                 if evidence.get("researchId") != research_id or evidence.get("status") != "ok":
                     continue
-                for source in web_search.relevant_ppt_sources(query, evidence["sources"]):
+                for source in evidence["sources"]:
+                    if not research_tools.matches_sources(plan['targets'], source):
+                        continue
                     if source["url"] not in sources or source.get("pageExcerpt") and not sources[source["url"]].get("pageExcerpt"):
                         sources[source["url"]] = source
         if sources:
             evidence = {"query": query, "status": "ok", "sources": list(sources.values())[:6], "reused": True}
             return {"research": lambda: evidence, "research_id": research_id}
-        if mode is True or intent or search_now:
-            return {"research": research_tools.Research(brief, message, questions), "research_id": research_id}
-        return {}
+        if mode is True or intent or search_now or needs_facts:
+            task = research_tools.Research(plan=plan, recent_dialog=history or ())
+        elif intake and (plan['queries'] or plan['urls']):
+            task = research_tools.Research(automatic=True, plan=plan, recent_dialog=history or ())
+        else:
+            return {}
+        return {"research": task, "research_id": research_id}
 
     def language_task(self, db, owner, body, message, system, label, result_key, parse, *, max_output=4096,
                       warnings=None, research=None, research_id="", research_instruction=web_search.PPT_INSTRUCTION,
@@ -1119,7 +1450,7 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
 
     def stream_chat(self, db, owner, identifier, body):
         search = web_search.requested(body)
-        budget = web_search.MAX_CONTEXT_BYTES if search else 0
+        budget = web_search.MAX_CONTEXT_TOKENS if search else 0
         if body.get("agent") is True:
             model, messages, turn, *planning = agent.start(db, owner, identifier, body, extra_input=budget, search_planning=search)
         else:
@@ -1331,13 +1662,39 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
             raise ApiError(409, "积分精度已更新，请刷新页面后重新提交。")
 
     def admin(self, db, method, path, admin_id):
+        if path == "/api/admin/ppt-outline-rules" and method in ("GET", "PUT"):
+            if method == "PUT":
+                body = self.json_body(16 * 1024)
+                if not isinstance(body, dict):
+                    raise ApiError(400, "PPT 大纲编写规则格式无效。")
+                value = body.get("text")
+                if body.get("restore") is True:
+                    value = ""
+                else:
+                    value = commercial.text(value, "PPT 大纲系统提示词", agent.MAX_CUSTOM_RULE)
+                    if value == ppt_brief.DEFAULT_EDITORIAL_PROMPT:
+                        value = ""
+                rule = agent.save_rule(db, admin_id, agent.PPT_OUTLINE_RULE, {"text": value, "revision": body.get("revision")})
+            else:
+                rule = agent.load_rule(db, agent.PPT_OUTLINE_RULE)
+            return {"text": rule["text"] or ppt_brief.DEFAULT_EDITORIAL_PROMPT, "revision": rule["revision"],
+                    "isDefault": not rule["text"], "maximum": agent.MAX_CUSTOM_RULE}
         if method == "GET" and path == "/api/admin/skills":
             return agent.skill_catalog(db)
         skill = re.fullmatch(r"/api/admin/skills/([a-z]+)", path)
         if method == "PUT" and skill:
             return agent.save_rule(db, admin_id, skill[1], self.json_body(32 * 1024))
         if path == "/api/admin/storage" and method == "GET":
-            return {"directory": str(DATA.resolve()), "database": str(DATABASE.resolve())}
+            return {"directory": str(DATA), "database": str(DATABASE), "canOpenDirectory": hasattr(os, "startfile")}
+        if path == "/api/admin/storage/open" and method == "POST":
+            open_directory = getattr(os, "startfile", None)
+            if open_directory is None:
+                raise ApiError(501, "请复制保存路径，在本机文件管理器中打开。")
+            try:
+                open_directory(str(DATA))
+            except OSError as error:
+                raise ApiError(500, "无法打开保存文件夹，请复制路径后在文件资源管理器中打开。") from error
+            return {"ok": True}
         if path == "/api/admin/generation-settings" and method in ("GET", "PUT"):
             if method == "PUT":
                 concurrency = self.json_body().get("concurrency")

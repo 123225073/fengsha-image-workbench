@@ -24,6 +24,7 @@ from urllib.parse import quote
 from PIL import Image, ImageDraw, ImageOps
 
 import commercial_documents as documents
+import commercial_ppt_brief as ppt_brief
 import commercial_ppt as ppt_documents
 from commercial_ppt_catalog import STYLE_REFERENCES as PPT_STYLE_REFERENCES
 import commercial_formats as formats
@@ -39,6 +40,7 @@ import commercial_research as research_tools
 from commercial_billing import CREDIT_ADJUSTMENT_MAX
 
 MAX_GENERATION_CONCURRENCY = 20
+MAX_WORKBENCH_PROMPT_CHARS = 120_000
 
 _previews = {}
 _preview_lock = threading.Lock()
@@ -279,6 +281,16 @@ def owned_asset(db, owner, identifier, image_only=False, include_trash=False):
     return row
 
 
+def validate_input_images(db, owner, identifiers, *, check_total=False):
+    total = 0
+    for identifier in identifiers:
+        asset = owned_asset(db, owner, identifier, image_only=True)
+        if check_total:
+            total += asset["size"]
+    if total >= provider.MAX_IMAGE:
+        raise CommercialError(413, "所选参考图合计已达到 64 MB，请缩小部分图片或移除后再提交。")
+
+
 def list_assets(db, owner, trash=False):
     rows = db.execute("""SELECT a.id,a.name,a.mime,a.size,a.created,COALESCE(d.kind,'upload') AS kind,
         COALESCE(d.tags,'') AS tags,COALESCE(d.notes,'') AS notes,d.parent_id AS parentId,d.job_id AS jobId,
@@ -419,7 +431,10 @@ def check_generation_output(model, output):
 
 def submit_jobs(db, owner, body, *, upscale_method=None):
     requests = body.get("requests")
-    if not isinstance(requests, list) or not 1 <= len(requests) <= 12:
+    if not isinstance(requests, list) or not requests:
+        raise CommercialError(400, "请提交至少一个任务。")
+    if len(requests) > 12 and (len(requests) > ppt_documents.MAX_OUTPUT_SLIDES or
+            not all(isinstance(item, dict) and item.get("scope") == "ppt" for item in requests)):
         raise CommercialError(400, "一次可提交 1 至 12 个任务。")
     records = []
     for item in requests:
@@ -444,8 +459,8 @@ def submit_jobs(db, owner, body, *, upscale_method=None):
         if (not isinstance(image_ids, list) or len(image_ids) > provider.MAX_INPUT_IMAGES
                 or any(not isinstance(key, str) for key in image_ids) or len(set(image_ids)) != len(image_ids)):
             raise CommercialError(400, "参考图片格式无效。")
-        for identifier in image_ids:
-            owned_asset(db, owner, identifier, image_only=True)
+        validate_input_images(db, owner, image_ids, check_total=scope == "image" and not (
+            item.get("regions") or item.get("mask") or upscale_method))
         mask = item.get("mask")
         regions = item.get("regions")
         if mask is not None and (not image_ids or regions is not None or not valid_rectangle(mask)):
@@ -498,6 +513,18 @@ def submit_jobs(db, owner, body, *, upscale_method=None):
                 context["posterShot"] = poster_shot
             if scope == "poster" and raw_context.get("posterPromptOnly") is True:
                 context["posterPromptOnly"] = True
+            if scope == "poster" and raw_context.get("variantSlot"):
+                variant_slot = raw_context["variantSlot"]
+                if not isinstance(variant_slot, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", variant_slot):
+                    raise CommercialError(400, "海报方案槽位无效。")
+                context["variantSlot"] = variant_slot
+            if scope == "poster" and raw_context.get("sourceAssetId"):
+                source_asset_id = raw_context["sourceAssetId"]
+                if not isinstance(source_asset_id, str) or not db.execute(
+                        "SELECT 1 FROM assets WHERE id=? AND user_id=? AND mime LIKE 'image/%'",
+                        (source_asset_id, owner)).fetchone():
+                    raise CommercialError(400, "基准海报素材不存在或无权使用。")
+                context["sourceAssetId"] = source_asset_id
             if scope == "poster" and "posterCopy" in raw_context:
                 copy = raw_context["posterCopy"]
                 if not isinstance(copy, dict):
@@ -530,9 +557,19 @@ def submit_jobs(db, owner, body, *, upscale_method=None):
         if scope == "poster" and context and db.execute("""
             SELECT 1 FROM generation_jobs WHERE owner=? AND scope='poster' AND status IN ('queued','running')
             AND json_extract(payload,'$.context.documentId')=?
-            AND COALESCE(json_extract(payload,'$.context.formatId'),'main')=? LIMIT 1
-            """, (owner, context["documentId"], context.get("formatId", "main"))).fetchone():
+            AND COALESCE(json_extract(payload,'$.context.formatId'),'main')=?
+            AND COALESCE(json_extract(payload,'$.context.variantSlot'),'')=? LIMIT 1
+            """, (owner, context["documentId"], context.get("formatId", "main"), context.get("variantSlot", ""))).fetchone():
             raise CommercialError(409, "同一海报尺寸已有任务在排队或生成，请刷新后选择尚未提交的尺寸。")
+        if scope == "ppt" and context.get("generationId") and db.execute("""
+            SELECT 1 FROM generation_jobs WHERE owner=? AND scope='ppt' AND status IN ('queued','running')
+            AND json_extract(payload,'$.context.documentId')=?
+            AND json_extract(payload,'$.context.generationId')=?
+            AND json_extract(payload,'$.context.index')=?
+            AND (json_extract(payload,'$.context.phase')='board')=?
+            LIMIT 1
+            """, (owner, context["documentId"], context["generationId"], context["index"], context["phase"] == "board")).fetchone():
+            raise CommercialError(409, "该 PPT 页已有任务在排队或生成，请刷新分镜后再提交。")
         identifier = uuid.uuid4().hex
         if model["price"]:
             change_points(db, owner, -model["price"], "预留 · " + label, "reserve:" + identifier)
@@ -914,9 +951,9 @@ def conversation(db, owner, identifier, method):
 
 def start_chat(db, owner, identifier, body, *, system=None, max_output=4096, label="AI 对话",
                include_history=False, extra_input=0, asset_ids=None, capability="text", context_history=None,
-               search_planning=False, memory_scope=None):
+               search_planning=False, memory_scope=None, max_prompt=12000):
     row = owned_conversation(db, owner, identifier)
-    prompt = text(body.get("text"), "消息", 12000)
+    prompt = text(body.get("text"), "消息", max_prompt)
     request = text(body.get("requestId"), "请求号", 80)
     existing = db.execute("SELECT * FROM chat_turns WHERE conversation=? AND request_id=?", (identifier, request)).fetchone()
     if existing:
@@ -984,7 +1021,7 @@ def billing_view(turn):
             "charged": turn["price"] if turn["status"] == "succeeded" or (turn["status"] == "failed" and usage) else None}
 
 
-def finish_chat(db, owner, turn_id, reply, status, receipt=None, label="AI 对话", *, reconcile=False):
+def finish_chat(db, owner, turn_id, reply, status, receipt=None, label="AI 对话", *, reconcile=False, refund_all=False):
     row = db.execute("SELECT * FROM chat_turns WHERE id=? AND status=?", (turn_id, "unknown" if reconcile else "running")).fetchone()
     if not row:
         raise CommercialError(409, "语言任务状态已变化，请刷新。")
@@ -993,7 +1030,9 @@ def finish_chat(db, owner, turn_id, reply, status, receipt=None, label="AI 对�
     auxiliary = [*(receipt.get('memoryCalls') or []), *([receipt['researchCall']] if receipt.get('researchCall') else [])]
     # Unknown usage in any paid call must not be hidden by a subsequent successful call.
     unresolved = any(call.get('uncertain') or (call.get('completed') and token_usage(call.get('usage')) is None) for call in auxiliary)
-    if unresolved:
+    if refund_all and status == "failed":
+        unresolved = False
+    elif unresolved:
         usage, status = None, 'unknown'
     else:
         for call in auxiliary:
@@ -1006,7 +1045,8 @@ def finish_chat(db, owner, turn_id, reply, status, receipt=None, label="AI 对�
     rates = json.loads(row["token_rates"]) if row["token_rates"] else None
     reserved = row["price"]
     charged = reserved
-    if status == "failed" and usage is None:
+    if status == "failed" and (usage is None or refund_all):
+        charged = 0
         change_points(db, owner, reserved, "释放 · " + label, f"chat-release:{turn_id}")
     elif status in ("succeeded", "failed"):
         if usage is None and rates and any(rates.values()):
@@ -1091,14 +1131,14 @@ def chat_task(database, owner, body, message, system, label, parse=None, *, max_
         if project_id:
             db.execute("INSERT OR IGNORE INTO creative_project_chats(project_id,conversation_id) VALUES(?,?)",
                        (project_id, identifier))
-        extra_input = (web_search.MAX_CONTEXT_BYTES if research else 0) + (2048 if image_uri else 0)
+        extra_input = (web_search.MAX_CONTEXT_TOKENS if research else 0) + (2048 if image_uri else 0)
         if visual_references:
             extra_input += min(len(visual_references[1]), ecommerce.MAX_VISION_REFERENCES) * ecommerce.VISION_TOKEN_BUDGET
         model, previous, turn = start_chat(db, owner, identifier, {**body, "requestId": request, "text": message},
                                            system=system, max_output=max_output, label=label,
                                            extra_input=extra_input, capability="vision" if image_uri else "text",
                                            context_history=context_history, search_planning=isinstance(research, research_tools.Research),
-                                           memory_scope=memory_scope)
+                                           memory_scope=memory_scope, max_prompt=MAX_WORKBENCH_PROMPT_CHARS)
     if ready is not None:
         ready()
     if not model:
@@ -1121,7 +1161,11 @@ def chat_task(database, owner, body, message, system, label, parse=None, *, max_
         if research:
             if isinstance(research, research_tools.Research):
                 research.prepare(model, receipt)
-            evidence = web_search.bounded_evidence(research())
+            researched = research()
+        else:
+            researched = None
+        if researched is not None:
+            evidence = web_search.bounded_evidence(researched)
             with database() as db:
                 db.execute("UPDATE chat_turns SET web_search=? WHERE id=?",
                            (json.dumps({**evidence, "researchId": research_id}, ensure_ascii=False), turn))
@@ -1157,7 +1201,7 @@ def chat_task(database, owner, body, message, system, label, parse=None, *, max_
     except CommercialError as error:
         with database() as db:
             db.execute("BEGIN IMMEDIATE")
-            error.billing = finish_chat(db, owner, turn, "", "failed", receipt, label)
+            error.billing = finish_chat(db, owner, turn, "", "failed", receipt, label, refund_all=True)
         raise
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
@@ -1230,9 +1274,64 @@ def clean_poster_advisor_prompt(prompt):
     )).strip()
 
 
+def _extract_json_payload(reply, expected=(list, dict), *, unwrap_keys=()):
+    """Extract JSON from plain text, fenced blocks, or replies with extra prose."""
+    if not isinstance(reply, str) or not reply.strip():
+        raise ValueError("empty json payload")
+    cleaned = reply.strip()
+    candidates = []
+    if cleaned.startswith("```"):
+        candidates.append(re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE).strip())
+    candidates.append(cleaned)
+    for match in re.finditer(r"```(?:json)?\s*([\s\S]*?)```", cleaned, flags=re.IGNORECASE):
+        block = match.group(1).strip()
+        if block:
+            candidates.append(block)
+
+    def _accept(value):
+        if isinstance(value, expected):
+            return value
+        if list in expected and isinstance(value, dict):
+            for key in unwrap_keys:
+                if isinstance(value.get(key), list):
+                    return value[key]
+        return None
+
+    for candidate in candidates:
+        for attempt in (candidate, re.sub(r",\s*([}\]])", r"\1", candidate)):
+            try:
+                raw = json.loads(attempt)
+            except ValueError:
+                continue
+            parsed = _accept(raw)
+            if parsed is not None:
+                return parsed
+            # Pure JSON of an incompatible top-level shape (e.g. a list when a dict is required).
+            if candidate == cleaned:
+                raise ValueError("unexpected json root type")
+            break
+
+    decoder = json.JSONDecoder()
+    openers = tuple(ch for ch, kind in (("[", list), ("{", dict))
+                    if kind in expected or (ch == "{" and list in expected and unwrap_keys))
+    for index, char in enumerate(cleaned):
+        if char not in openers:
+            continue
+        snippet = cleaned[index:]
+        for attempt in (snippet, re.sub(r",\s*([}\]])", r"\1", snippet)):
+            try:
+                value, _ = decoder.raw_decode(attempt)
+            except ValueError:
+                continue
+            parsed = _accept(value)
+            if parsed is not None:
+                return parsed
+    raise ValueError("no matching json payload")
+
+
 def poster_advisor_result(reply):
     try:
-        value = json.loads(re.sub(r"^\x60\x60\x60(?:json)?\s*|\s*\x60\x60\x60$", "", reply.strip(), flags=re.IGNORECASE))
+        value = _extract_json_payload(reply, (dict,))
         if not isinstance(value, dict) or not isinstance(value.get("formats"), list):
             raise ValueError
         formats = list(dict.fromkeys(item for item in value["formats"] if isinstance(item, str) and item in POSTER_FORMATS))
@@ -1244,33 +1343,100 @@ def poster_advisor_result(reply):
         raise CommercialError(422, "AI 返回的海报方案无法识别，请重新整理或更换模型。") from error
 
 
-def outline_result(reply, *, max_pages=24, include_agenda=False):
-    try:
-        if not isinstance(reply, str):
+def outline_page_object(row):
+    """Expose named fields to the model/API. Older rows may end in a section number."""
+    page = dict(zip(("title", "detail", "layout", "chapter"), row))
+    if len(row) > 4 and isinstance(row[4], dict):
+        page.update({key: row[4][key] for key in ("keyTakeaway", "visualPlan") if key in row[4]})
+    return page
+
+
+def _outline_metadata(item):
+    def clean(value, label, limit):
+        return documents._clean_text(text(value, label, limit, 0)).strip()
+
+    meta = {}
+    if item.get("keyTakeaway") is not None:
+        takeaway = clean(item["keyTakeaway"], "本页结论", 300)
+        if takeaway:
+            meta["keyTakeaway"] = takeaway
+    plan = item.get("visualPlan")
+    if plan is None:
+        return meta
+    if not isinstance(plan, dict):
+        raise ValueError
+    visual = {}
+    for key, limit in (("diagramType", 160), ("composition", 600), ("emphasis", 600)):
+        if plan.get(key) is not None:
+            value = clean(plan[key], key, limit)
+            if value:
+                visual[key] = value
+    if plan.get("nodes") is not None:
+        nodes = plan["nodes"]
+        if not isinstance(nodes, list) or len(nodes) > 12:
             raise ValueError
-        cleaned = reply.strip()
-        if cleaned.startswith("```"):
-            cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE)
-        pages = json.loads(cleaned)
+        values = [clean(node, "图示节点", 300) for node in nodes]
+        if any(values):
+            visual["nodes"] = [value for value in values if value]
+    if visual:
+        meta["visualPlan"] = visual
+    return meta
+
+
+def _outline_row(item, include_citations, previous=None):
+    source = item if isinstance(item, list) else previous
+    if isinstance(item, list):
+        if not 2 <= len(item) <= 6:
+            raise ValueError
+        item = outline_page_object(item)
+    if not isinstance(item, dict):
+        raise ValueError
+    if previous is not None:
+        old = outline_page_object(previous)
+        item = {**{key: old[key] for key in ("chapter", "keyTakeaway", "visualPlan") if key in old}, **item}
+        if isinstance(old.get("visualPlan"), dict) and isinstance(item.get("visualPlan"), dict):
+            item["visualPlan"] = {**old["visualPlan"], **item["visualPlan"]}
+
+    title, detail = text(item["title"], "页标题", 120), text(item["detail"], "页内容", 2000, 0)
+    if not include_citations:
+        title = ppt_brief.without_slide_citations(title)
+        detail = ppt_brief.without_slide_citations(detail)
+    title = documents._clean_text(title)
+    if not title.strip():
+        raise ValueError
+    row = [title, documents._clean_text(detail)]
+    if "layout" in item:
+        if not isinstance(item["layout"], str) or item["layout"] not in ppt_documents.LAYOUTS:
+            raise ValueError
+        row.append(item["layout"])
+    meta = _outline_metadata(item)
+    # A legacy stored row may have its section number after the chapter.
+    number = None
+    if source is not None and len(source) > 4:
+        if not isinstance(source[4], dict):
+            number = source[4]
+        elif len(source) > 5:
+            number = source[5]
+        if number is not None and not (type(number) is int or isinstance(number, str) and len(number) <= 60):
+            raise ValueError
+    has_chapter_slot = source is not None and len(source) > 3
+    if meta or item.get("chapter") or has_chapter_slot:
+        if len(row) == 2:
+            row.append("points")
+        row.append(text(item.get("chapter") or "", "章节名", 60, 0))
+    if meta:
+        row.append(meta)
+    if number is not None:
+        row.append(number)
+    return row
+
+
+def outline_result(reply, *, max_pages=24, include_agenda=False, include_citations=True):
+    try:
+        pages = _extract_json_payload(reply, (list,), unwrap_keys=("slides", "pages", "outline"))
         if not isinstance(pages, list) or not 1 <= len(pages) <= max_pages:
             raise ValueError
-        result = []
-        for item in pages:
-            if not isinstance(item, dict):
-                raise ValueError
-            title, detail = text(item["title"], "页标题", 120), text(item["detail"], "页内容", 2000, 0)
-            if not documents._clean_text(title).strip():
-                raise ValueError
-            page = [documents._clean_text(title), documents._clean_text(detail)]
-            if "layout" in item:
-                if not isinstance(item["layout"], str) or item["layout"] not in ppt_documents.LAYOUTS:
-                    raise ValueError
-                page.append(item["layout"])
-            if item.get("chapter"):
-                if len(page) == 2:
-                    page.append("points")
-                page.append(text(item["chapter"], "章节名", 60))
-            result.append(page)
+        result = [_outline_row(item, include_citations) for item in pages]
         if include_agenda:
             agenda = next((page for page in result if (len(page) > 2 and page[2] == "agenda") or
                            page[0].strip().casefold() in {"目录", "内容提要", "议程", "汇报提纲", "agenda", "table of contents"}), None)
@@ -1289,13 +1455,129 @@ def outline_result(reply, *, max_pages=24, include_agenda=False):
         raise CommercialError(422, "AI 返回的大纲不完整或格式不正确，未保存半份结果。请减少页数或每页字数后重试，也可更换模型。") from error
 
 
-def outline_changes(reply, page_count, *, target_page=None):
+def _set_row_layout(row, kind):
+    if len(row) > 2:
+        row[2] = kind
+    else:
+        row.append(kind)
+
+
+def planned_outline_result(reply, options, *, include_citations):
+    rows = outline_result(reply, max_pages=26, include_citations=include_citations)
+    if not include_citations:
+        rows = [row for row in rows if row[0].casefold() not in {
+            "来源", "参考来源", "参考资料", "参考文献", "参考链接", "references", "sources"
+        }]
+    layout = lambda row: row[2] if len(row) > 2 else None
+    rows = [row for row in rows if layout(row) != "agenda"]
+    if not rows:
+        raise CommercialError(422, "AI 返回的页序或页数不符合要求，请重新生成大纲。")
+
+    # Normalize cover slide to position 0 and demote any duplicate covers.
+    cover_idx = next((i for i, row in enumerate(rows) if layout(row) == "cover"), None)
+    if cover_idx is None:
+        if layout(rows[0]) not in {"section", "closing"} and len(rows) >= 2:
+            _set_row_layout(rows[0], "cover")
+        else:
+            rows.insert(0, [rows[0][0], "", "cover"])
+    elif cover_idx > 0:
+        rows.insert(0, rows.pop(cover_idx))
+    for row in rows[1:]:
+        if layout(row) == "cover":
+            _set_row_layout(row, "points")
+
+    # Normalize closing slide to the final position and demote any middle closings.
+    closing_idx = next((i for i in range(len(rows) - 1, 0, -1) if layout(rows[i]) == "closing"), None)
+    if closing_idx is None:
+        rows.append(["感谢聆听", "欢迎交流与指正", "closing"])
+    elif closing_idx < len(rows) - 1:
+        rows.append(rows.pop(closing_idx))
+    for row in rows[1:-1]:
+        if layout(row) == "closing":
+            _set_row_layout(row, "points")
+
+    # Ensure every middle slide has a concrete layout.
+    for row in rows[1:-1]:
+        if layout(row) is None:
+            _set_row_layout(row, "points")
+
+    body_pages = [row for row in rows[1:-1] if layout(row) != "section"]
+    if options["sections"]:
+        if not body_pages:
+            raise CommercialError(422, "章节页后需要有对应的正文页。AI 返回的章节安排不完整，请重新生成大纲。")
+        middle = []
+        for row in rows[1:-1]:
+            if layout(row) == "section":
+                row[0] = re.sub(r"^(?:第\s*\d+\s*章\s*|\d{1,2}\s*[.、|｜:：]\s*|0\d\s+)", "", row[0]).strip() or row[0]
+                row[1] = ""
+                if middle and layout(middle[-1]) == "section":
+                    middle[-1] = row
+                else:
+                    middle.append(row)
+            else:
+                middle.append(row)
+        while middle and layout(middle[-1]) == "section":
+            middle.pop()
+        if not middle or layout(middle[0]) != "section":
+            first_body = middle[0]
+            chapter = first_body[3] if len(first_body) > 3 and first_body[3] else first_body[0]
+            middle.insert(0, [chapter, "", "section"])
+        rows = [rows[0], *middle, rows[-1]]
+    else:
+        normalized_middle = []
+        for row in rows[1:-1]:
+            if layout(row) == "section":
+                if row[1].strip():
+                    _set_row_layout(row, "points")
+                    normalized_middle.append(row)
+            else:
+                normalized_middle.append(row)
+        if not normalized_middle and not any(layout(row) not in {"cover", "closing", "section", "agenda"} for row in rows):
+            raise CommercialError(422, "AI 返回的大纲缺少正文页，请重新生成大纲。")
+        rows = [rows[0], *normalized_middle, rows[-1]]
+
+    if options["agenda"]:
+        rows.insert(1, ["目录", "", "agenda"])
+
+    # Trim overflow cleanly to max 24 slides while preserving cover, agenda, section validity, and closing.
+    while len(rows) > 24:
+        removed = False
+        for idx in range(len(rows) - 2, 0, -1):
+            if layout(rows[idx]) not in {"cover", "agenda", "section", "closing"}:
+                rows.pop(idx)
+                if idx - 1 >= 1 and layout(rows[idx - 1]) == "section" and layout(rows[idx]) in {"section", "closing"}:
+                    rows.pop(idx - 1)
+                removed = True
+                break
+        if not removed:
+            break
+
+    if not 2 <= len(rows) <= 24 or layout(rows[0]) != "cover" or layout(rows[-1]) != "closing" or any(
+            layout(row) in {"cover", "closing"} for row in rows[1:-1]):
+        raise CommercialError(422, "AI 返回的页序或页数不符合要求，请重新生成大纲。")
+    return rows
+
+
+def focused_outline_result(reply, page, *, include_citations=True, previous_slide=None):
+    try:
+        result = _extract_json_payload(reply, (dict,))
+        explanation = text(result["reply"], "修改说明", 2000)
+        slide = result["slide"]
+        if slide is not None and (not isinstance(slide, dict) or "layout" not in slide):
+            raise ValueError
+        changes = []
+        if slide is not None:
+            changes.append({"op": "update", "page": page,
+                            "slide": _outline_row(slide, include_citations, previous_slide)})
+        return {"reply": explanation, "changes": changes}
+    except (AttributeError, ValueError, KeyError, TypeError, CommercialError) as error:
+        raise CommercialError(422, "AI 未返回完整的单页改稿。原大纲已保留，请重试。") from error
+
+
+def outline_changes(reply, page_count, *, target_page=None, include_citations=True, previous_rows=None):
     """Validate edits against original page numbers and keep the rest out of the model response."""
     try:
-        cleaned = reply.strip()
-        if cleaned.startswith("```"):
-            cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE)
-        changes = json.loads(cleaned)
+        changes = _extract_json_payload(reply, (list,), unwrap_keys=("changes", "ops", "operations"))
         if not isinstance(changes, list) or len(changes) > 2 * ppt_documents.MAX_OUTPUT_SLIDES:
             raise ValueError
         affected = set()
@@ -1322,7 +1604,11 @@ def outline_changes(reply, page_count, *, target_page=None):
             if op in ("insert", "update"):
                 if not isinstance(change["slide"], dict) or "layout" not in change["slide"]:
                     raise ValueError
-                item["slide"] = outline_result(json.dumps([change["slide"]], ensure_ascii=False))[0]
+                previous = previous_rows[page - 1] if op == "update" and previous_rows is not None else None
+                try:
+                    item["slide"] = _outline_row(change["slide"], include_citations, previous)
+                except CommercialError as error:
+                    raise ValueError from error
             total += (op == "insert") - (op == "delete")
             result.append(item)
         if not 1 <= total <= ppt_documents.MAX_OUTPUT_SLIDES:
@@ -1347,8 +1633,13 @@ def export_ppt(db, store, owner, payload, *, image_only_pages=None, review_pages
         raise CommercialError(400, "导出参数格式无效。")
     if payload.get("format") == "native":
         return ppt_documents.export_native(payload.get("slides"), payload.get("template"), metadata=export_metadata)
-    if payload.get("format") not in (None, "image", "editable"):
+    mode = payload.get("format")
+    if mode not in (None, "image", "editable"):
         raise CommercialError(400, "请选择原生可编辑版、原图版或图片文字可编辑版。")
+    editable = mode == "editable" if mode else payload.get("editable") is True
+    if mode and "editable" in payload and payload["editable"] is not editable:
+        raise CommercialError(400, "导出格式与文字编辑设置不一致，请重新选择导出方式。")
+    auto = editable and payload.get("auto", mode == "editable") is True
     pages = payload.get("slides")
     if not isinstance(pages, list) or not 1 <= len(pages) <= documents.MAX_EXPORT_SLIDES:
         raise CommercialError(400, f"请选择 1 至 {documents.MAX_EXPORT_SLIDES} 张幻灯片。")
@@ -1358,13 +1649,21 @@ def export_ppt(db, store, owner, payload, *, image_only_pages=None, review_pages
             raise CommercialError(400, "幻灯片参数格式无效。")
         asset = owned_asset(db, owner, page.get("assetId"), True)
         slides.append({"image": store.read(asset["id"]), "title": page.get("title", ""),
-                       "textboxes": page.get("textboxes", []) if payload.get("editable") is True else [],
+                       "textboxes": page.get("textboxes", []) if editable else [],
                        "preserveImage": page.get("preserveImage") is True})
     if export_metadata is not None:
-        export_metadata.update(mode="editable" if payload.get("editable") is True else "image",
+        export_metadata.update(mode="editable" if editable else "image",
                                inputSlides=len(pages), slides=len(pages), continuedSlides=0)
-    return documents.export_presentation(slides, auto=payload.get("editable") is True and payload.get("auto") is True,
-                                         image_only_pages=image_only_pages, review_pages=review_pages)
+    allow_image = payload.get("fallbackToImage") is True
+    content = documents.export_presentation(slides, auto=auto, image_only_pages=image_only_pages,
+                                            review_pages=review_pages, fallback_to_image=allow_image)
+    if editable and not auto:
+        unmarked = [i for i, slide in enumerate(slides, 1) if slide["preserveImage"] or not slide["textboxes"]]
+        if len(unmarked) == len(slides) and not allow_image:
+            raise documents.DocumentError("没有可编辑文字。请先圈选文字，或选择自动识别。")
+        if image_only_pages is not None:
+            image_only_pages.extend(unmarked)
+    return content
 
 
 def disposition(name):

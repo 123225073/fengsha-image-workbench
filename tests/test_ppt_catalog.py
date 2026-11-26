@@ -11,7 +11,7 @@ from PIL import Image
 
 from commercial_ppt import PALETTES, _template
 from commercial_ppt_catalog import (
-    BUILTIN_KEYS, CATALOG_SCRIPT, CATEGORIES, EXTRA_STYLES, PAGE_TYPES, REFERENCE_ROOT, STYLE_REFERENCES,
+    BASE_PAGE_TYPES, BUILTIN_KEYS, CATALOG_SCRIPT, CATEGORIES, EXTRA_STYLES, PAGE_TYPES, REFERENCE_ROOT, STYLE_REFERENCES,
     load_reference_catalog,
 )
 from commercial_projects import TEMPLATE_OPTIONS
@@ -68,6 +68,21 @@ class PptCatalogTests(TestCase):
             self.assertEqual(len(catalog), 1)
             self.assertEqual(catalog[0], {**entry, "inner": None})
             self.assertEqual(set(assets), {*BUILTIN_KEYS, "catalog-test"})
+
+    def test_legacy_manifest_can_add_individual_diagram_compositions(self):
+        original = {"category": "技术分享 PPT", "title": "技术评审", "summary": "核对机制",
+                    "type": "清晰标注", "colors": ["#000000", "#FFFFFF", "#666688"],
+                    "pages": dict.fromkeys(BASE_PAGE_TYPES, "按内容安排留白")}
+        old = {**original, "key": "legacy", "name": "旧目录样式"}
+        extra = {**original, "key": "custom", "name": "定制时间轴",
+                 "pages": {**original["pages"], "timeline": "使用逐级跃迁的时间轴"}}
+        with TemporaryDirectory() as folder:
+            directory = Path(folder)
+            for row in (old, extra):
+                Image.new("RGB", (64, 64)).save(directory / f"{row['key']}.jpg")
+            (directory / "catalog-test.json").write_text(json.dumps([old, extra]), encoding="utf-8")
+            entries, _ = load_reference_catalog(directory)
+            self.assertEqual([entry["pages"] for entry in entries], [old["pages"], extra["pages"]])
 
 
 def verify_full_delivery():

@@ -50,9 +50,20 @@ function Find-Python {
     }
 }
 
+function Get-LocalSha256([string]$Path) {
+    $stream = [IO.File]::OpenRead($Path)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        return [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '')
+    } finally {
+        $sha.Dispose()
+        $stream.Dispose()
+    }
+}
+
 function Receive-Archive([string]$Uri, [string]$Destination, [string]$Sha256) {
     Invoke-WebRequest -UseBasicParsing -Uri $Uri -OutFile $Destination -TimeoutSec 120
-    if ((Get-FileHash -LiteralPath $Destination -Algorithm SHA256).Hash -ne $Sha256) {
+    if ((Get-LocalSha256 $Destination) -ne $Sha256) {
         throw 'Downloaded file did not match its SHA-256 checksum.'
     }
 }
@@ -131,7 +142,13 @@ if ($env:FENGSHA_WORKSPACE_PORT -and (-not [int]::TryParse($env:FENGSHA_WORKSPAC
 $localUri = "http://127.0.0.1:$port/"
 $running = try { Invoke-RestMethod -Uri ($localUri + 'api/health') -TimeoutSec 1 } catch { $null }
 if ($running -and $running.service -eq 'fengsha-workspace') {
-    Write-Host 'The workbench is already running. To load updated code, stop its original window before restarting.'
+    $serverSource = Get-Content -LiteralPath (Join-Path $root 'workspace_server.py') -Raw -Encoding UTF8
+    $expectedVersion = [regex]::Match($serverSource, 'FengshaWorkspace/([0-9]+\.[0-9]+\.[0-9]+)').Groups[1].Value
+    if (-not $expectedVersion -or $running.version -ne $expectedVersion) {
+        $activeVersion = if ($running.version) { $running.version } else { 'unknown' }
+        throw ("Running version: $activeVersion. Installed version: $expectedVersion. Save your work, wait for active jobs to finish, press Ctrl+C in the original workbench window, then run this launcher again.")
+    }
+    Write-Host ("Workbench $expectedVersion is already running.")
     if (-not $NoBrowser) { Start-Process $localUri }
     return
 }
@@ -140,7 +157,7 @@ try { $listener.Start() } catch { throw "Port $port is in use. Close the program
 finally { $listener.Stop() }
 
 $marker = Join-Path $root '.venv\requirements.sha256'
-$requirementsHash = (Get-FileHash -LiteralPath $requirements -Algorithm SHA256).Hash
+$requirementsHash = Get-LocalSha256 $requirements
 $installed = $dependenciesReady -and (Test-Path -LiteralPath $marker) -and
     (Get-Content -LiteralPath $marker -Raw).Trim() -eq $requirementsHash
 if (-not $installed -and $disk.AvailableFreeSpace -lt 512MB) { throw 'Free at least 512 MB in the project drive for the first installation.' }

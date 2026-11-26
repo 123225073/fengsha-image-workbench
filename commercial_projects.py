@@ -402,7 +402,7 @@ def _delete_ppt_project(db, owner, identifier, revision):
     conversation_ids = {
         workbench_conversation(owner, label, f"{identifier}:{session_id}")
         for session_id in session_ids | {""}
-        for label in ("PPT 需求沟通", "PPT 大纲", "PPT 单页提示词")
+        for label in ("PPT 需求沟通", "PPT 大纲", "PPT 单页提示词", "PPT 单页大纲")
     }
     conversation_ids.update(item["conversation_id"] for item in db.execute("""SELECT c.id AS conversation_id
         FROM creative_project_chats p JOIN conversations c ON c.id=p.conversation_id

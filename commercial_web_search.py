@@ -15,6 +15,8 @@ import commercial_provider as provider
 
 
 MAX_CONTEXT_BYTES = 24_000
+# Non-ASCII costs at most 1.35 estimated tokens per two UTF-8 bytes.
+MAX_CONTEXT_TOKENS = (MAX_CONTEXT_BYTES * 135 + 199) // 200 + 12
 SEARCH_ENDPOINT = "https://www.bing.com/search"
 REQUESTED = re.compile(r"联网|上网查|在线查|搜索一下|搜一下|查找(?:官方|公开)(?:资料|来源|证据)|(?:帮我|先|请|去|网上)(?:查|搜索|核实)|\b(?:web search|look up online)\b", re.I)
 MODEL_NAME = re.compile(r"\b[a-zA-Z]{1,10}\s?\d{1,6}[\w-]*(?:\s+(?:Ultra|Pro|Max|Plus|Mini|Turbo))?\b", re.I)
@@ -110,7 +112,8 @@ POSTER_INSTRUCTION = (
 )
 PPT_INSTRUCTION = (
     "检索失败或来源不支持需求中的型号、参数、时间时，标记待核实，勿将相似型号的数据写成事实。"
-    "用于 PPT 大纲时，在每页 detail 的相关陈述后用 [1] 等标注本轮来源，遵守原有 JSON 输出格式。"
+    "用于 PPT 大纲或改单页时，来源默认只在工作台来源面板查看。仅在用户启用投影片来源时在稿内标注。"
+    "用于需求沟通时可以在回复里解释来源。遵守任务要求的输出格式。"
 )
 CREATION_TAIL = re.compile(
     r"的?(?:(?:淘宝|京东|电商|新品|活动|品牌)?(?:推广|宣传|促销)?(?:海报|套图|主图|详情页))(?=$|[，,。；;])"

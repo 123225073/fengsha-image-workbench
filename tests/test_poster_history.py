@@ -12,6 +12,25 @@ import test_context_and_billing as fixtures
 class PosterHistoryTests(unittest.TestCase):
     setUp = fixtures.BillingAndHistoryTests.setUp
 
+    def test_workspace_save_can_retry_a_committed_payload_without_replacing_newer_work(self):
+        with server.database() as db:
+            profile = lambda: db.execute("SELECT * FROM users WHERE id=1").fetchone()
+            initial = profile()["revision"]
+            body = {"revision": initial, "workspace": {"poster": {"title": "保留本地稿"}}}
+            with self.assertRaises(server.ApiError) as switched:
+                server.update_workspace(db, profile(), {**body, "ownerId": 2})
+            self.assertEqual(switched.exception.status, 409)
+            self.assertEqual(profile()["revision"], initial)
+            self.assertEqual(server.update_workspace(db, profile(), body), initial + 1)
+            self.assertEqual(server.update_workspace(db, profile(), body), initial + 1)
+            self.assertEqual(server.update_workspace(db, profile(), {**body, "revision": initial + 1}), initial + 1)
+            self.assertEqual(profile()["revision"], initial + 1)
+            server.update_workspace(db, profile(), {"revision": initial + 1, "workspace": {"poster": {"title": "新稿件"}}})
+            with self.assertRaises(server.ApiError) as stale:
+                server.update_workspace(db, profile(), body)
+            self.assertEqual(stale.exception.status, 409)
+            self.assertEqual(json.loads(profile()["workspace"])["poster"]["title"], "新稿件")
+
     def submit(self, db, request='one', copy=None):
         model = {'id': 'fixture', 'name': 'fixture', 'model': 'fixture', 'price': 0,
                  'maxReferences': 0, 'capabilities': ['generate']}
@@ -65,6 +84,30 @@ class PosterHistoryTests(unittest.TestCase):
             handler = object.__new__(server.WorkspaceHandler)
             self.assertIn(first['id'], [job['id'] for job in handler.jobs_snapshot(db, 1, True)])
             self.assertEqual(handler.jobs_snapshot(db, 2, True), [])
+
+    def test_poster_supports_concurrent_variant_slots_and_validates_source_asset(self):
+        model = {'id': 'fixture', 'name': 'fixture', 'model': 'fixture', 'price': 0,
+                 'maxReferences': 0, 'capabilities': ['generate']}
+        with server.database() as db, patch.object(provider, 'resolve', return_value=model):
+            submitted = commercial.submit_jobs(db, 1, {'requests': [
+                {'requestId': 'var-1', 'scope': 'poster', 'prompt': 'Poster A', 'label': '海报方案1', 'size': '100x100',
+                 'unitPrice': 0, 'context': {'documentId': 'project-a', 'formatId': 'feed', 'variantSlot': 'm1_1', 'posterPromptOnly': True}},
+                {'requestId': 'var-2', 'scope': 'poster', 'prompt': 'Poster B', 'label': '海报方案2', 'size': '100x100',
+                 'unitPrice': 0, 'context': {'documentId': 'project-a', 'formatId': 'feed', 'variantSlot': 'm1_2', 'posterPromptOnly': True}},
+            ]})
+            self.assertEqual(len(submitted['jobs']), 2)
+            with self.assertRaises(commercial.CommercialError) as dup:
+                commercial.submit_jobs(db, 1, {'requests': [
+                    {'requestId': 'var-dup', 'scope': 'poster', 'prompt': 'Poster A dup', 'label': '海报方案1', 'size': '100x100',
+                     'unitPrice': 0, 'context': {'documentId': 'project-a', 'formatId': 'feed', 'variantSlot': 'm1_1', 'posterPromptOnly': True}},
+                ]})
+            self.assertEqual(dup.exception.status, 409)
+            with self.assertRaises(commercial.CommercialError) as bad_source:
+                commercial.submit_jobs(db, 1, {'requests': [
+                    {'requestId': 'bad-src', 'scope': 'poster', 'prompt': 'Refine', 'label': '微调', 'size': '100x100',
+                     'unitPrice': 0, 'context': {'documentId': 'project-a', 'formatId': 'feed', 'variantSlot': 'r1', 'sourceAssetId': 'e' * 32}},
+                ]})
+            self.assertEqual(bad_source.exception.status, 400)
 
 
 if __name__ == '__main__':

@@ -49,7 +49,32 @@ def message_bytes(messages):
     return sum(16 + len(item['content'].encode('utf-8')) for item in messages)
 
 
-def excerpt_history(messages, query, budget):
+def estimate_tokens(text):
+    """Approximate a model window; billing still uses the provider's actual usage."""
+    ascii_count = len(text.encode('ascii', 'ignore'))
+    return (35 * ascii_count + 135 * (len(text) - ascii_count) + 99) // 100
+
+
+def message_tokens(messages):
+    return sum(12 + estimate_tokens(item['content']) for item in messages)
+
+
+def clip_tokens(text, budget):
+    if budget <= 0:
+        return ''
+    if estimate_tokens(text) <= budget:
+        return text
+    low, high = 0, min(len(text), budget * 100 // 35)
+    while low < high:
+        mid = (low + high + 1) // 2
+        if estimate_tokens(text[:mid]) <= budget:
+            low = mid
+        else:
+            high = mid - 1
+    return text[:low]
+
+
+def excerpt_history(messages, query, budget, *, tokens=False):
     """Extract original passages, not model-generated facts. Always retain their chronology."""
     terms = set(re.findall(r'[a-zA-Z][a-zA-Z0-9_.-]{2,}|[\u3400-\u9fff]{2,6}', query.lower()))
     passages = []
@@ -59,24 +84,42 @@ def excerpt_history(messages, query, budget):
             if not line.strip():
                 continue
             # A long paragraph may contain an early link or a late correction: retain both ends.
-            pieces = [line] if len(line) < 1200 else [line[:600], line[-600:], *(
-                line[max(0, match.start() - 100):match.end() + 200]
+            spans = [(0, len(line))] if len(line) < 1200 else [(0, 600), (len(line) - 600, len(line)), *(
+                (max(0, match.start() - 100), min(len(line), match.end() + 200))
                 for match in re.finditer(r'https?://[^\s<>]+|受众|确认|纠正|更正|必须|预算|版本', line)
             )]
-            for piece in pieces:
+            for start, end in dict.fromkeys(spans):
+                piece = line[start:end]
                 score = (8 if user else 0) + (6 if index == 0 else 0) + (2 if position == 0 else 0)
                 score += 12 * bool(re.search(r'https?://|确认|改为|纠正|更正|不是|不要|必须|只用|受众|预算|版本', piece))
                 score += 4 * sum(term in piece.lower() for term in terms)
-                passages.append((score, index, position, piece, user))
+                if tokens and index == len(messages) - 1 and message['content'].rstrip().endswith(piece.rstrip()):
+                    score += 8
+                passages.append((score, index, position, start, piece, user))
     selected, used = [], 0
-    for passage in sorted(passages, key=lambda item: (item[0], item[1]), reverse=True):
-        _, index, position, piece, user = passage
-        rendered = f'历史消息 {index + 1} {"用户" if user else "AI（未核实）"}：{piece}\n'
-        cost = len(rendered.encode('utf-8'))
+    ranked = sorted(passages, key=lambda item: (item[0], item[1]), reverse=True)
+    if tokens:
+        first_by_message = {}
+        for passage in ranked:
+            first_by_message.setdefault(passage[1], passage)
+        ranked = [*first_by_message.values(), *(p for p in ranked if first_by_message[p[1]] is not p)]
+    for passage in ranked:
+        _, index, position, start, piece, user = passage
+        label = f'历史消息 {index + 1} {"用户" if user else "AI（未核实）"}：'
+        if tokens:
+            # Leave room for both the user's instruction and the latest conclusion.
+            portion = min(max(0, budget - used), max(1, budget // 2)) - estimate_tokens(label + '…\n')
+            if portion < 8:
+                continue
+            if estimate_tokens(piece) > portion:
+                piece = (clip_tokens(piece, portion) + '…' if user else
+                         '…' + clip_tokens(piece[::-1], portion)[::-1])
+        rendered = label + piece + '\n'
+        cost = estimate_tokens(rendered) if tokens else len(rendered.encode('utf-8'))
         if used + cost <= budget:
-            selected.append((index, position, rendered))
+            selected.append((index, position, start, rendered))
             used += cost
-    return ''.join(item[2] for item in sorted(selected, key=lambda item: item[:2]))
+    return ''.join(item[3] for item in sorted(selected, key=lambda item: item[:3]))
 
 
 def pack_messages(system, history, prompt, *, extra_input=0, limit=None):

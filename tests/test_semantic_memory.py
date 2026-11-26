@@ -35,8 +35,8 @@ class SemanticMemoryTests(unittest.TestCase):
         self.final_messages = messages
         return '已按最新确认继续。'
 
-    def run_task(self, history, request='a', label='PPT 需求沟通', session='session-a', **kwargs):
-        return commercial.chat_task(server.database, 1, {**BODY, 'requestId': request}, '继续比较',
+    def run_task(self, history, request='a', label='PPT 需求沟通', session='session-a', message='继续比较', **kwargs):
+        return commercial.chat_task(server.database, 1, {**BODY, 'requestId': request}, message,
                                     '测试顾问', label, session_id=session, context_history=history, **kwargs)
 
     def test_semantic_summary_persists_reuses_and_keeps_recent_complete_turns(self):
@@ -107,7 +107,128 @@ class SemanticMemoryTests(unittest.TestCase):
             with patch.object(provider, 'resolve', return_value={**MODEL, 'contextWindowTokens': 40000}):
                 self.run_task(history, 'b')
         self.assertGreater(len(self.calls), 0)
-        self.assertLessEqual(context.message_bytes(self.final_messages) + 4096, 40000 * .8)
+        self.assertLessEqual(context.message_tokens(self.final_messages) + 4096, 40000 * .8)
+
+    def test_short_history_stays_verbatim_or_adapts_to_remaining_room(self):
+        turns = [{'question': f'第{i}轮。用户更正：受众为技术负责人。',
+                  'reply': '材料' * 4210 + '。末尾结论请验证预算。'} for i in (1, 2)]
+        self.assertGreater(len(turns[0]['reply'].encode()), 25000)
+        self.calls = []
+        with patch.object(provider, 'chat', side_effect=self.answer):
+            self.run_task([{'question': '继续', 'reply': '中' * 20000}], session='plain')
+            self.assertEqual(self.calls, [])
+            self.assertEqual(self.final_messages[-2]['content'], '中' * 20000)
+            for count, material, retain in ((1, 23000, 0), (2, 16000, 1)):
+                session = f'large-{count}'
+                history = turns[:count]
+                with self.subTest(turns=count):
+                    self.calls = []
+                    self.run_task(history, session=session, message='材' * material, max_output=12288)
+                    self.assertTrue(self.calls)
+                    self.assertLessEqual(context.message_tokens(self.final_messages) + 12288, int(65536 * .8))
+                    if retain:
+                        self.assertEqual(self.final_messages[-3:-1], context.history_messages(history[-1:]))
+                        self.assertEqual({u['turn'] for c in self.calls for u in c['older_dialogue']}, {1})
+                    else:
+                        excerpt = self.final_messages[-2]['content']
+                        self.assertIn('最近一轮原文节选', excerpt)
+                        self.assertIn('用户更正', excerpt)
+                        self.assertIn('末尾结论', excerpt)
+                        before = len(self.calls)
+                        self.run_task(history, request='reuse', session=session, message='材' * material, max_output=12288)
+                        self.assertEqual(len(self.calls), before)
+                        self.assertIn('最近一轮原文节选', self.final_messages[-2]['content'])
+                    with server.database() as db:
+                        row = db.execute('SELECT transcript FROM conversation_memory WHERE scope=?',
+                                         (memory.scope_key(1, '', 'ppt', session),)).fetchone()
+                        self.assertEqual(json.loads(row['transcript']), context.history_messages(history))
+
+    def test_fenced_sparse_and_oversized_summaries_preserve_priority_and_budget(self):
+        corrections = ['用户更正：预算由1000改为2000。']
+        supplied = {'goal': '交付实施方案', 'corrections': corrections, 'constraints': ['保留版本号'],
+                    'facts': ['较早事实' * 90, '来源较新的事实']}
+        reply = '整理结果：\n```json\n' + json.dumps(supplied, ensure_ascii=False) + '\n```'
+        encoded = memory.fit_summary(reply, 140)
+        value = json.loads(encoded)
+        self.assertLessEqual(context.estimate_tokens(encoded), 140)
+        self.assertEqual(value['goal'], supplied['goal'])
+        self.assertEqual(value['corrections'], corrections)
+        self.assertEqual(value['constraints'], supplied['constraints'])
+        self.assertEqual(value['facts'][-1], '来源较新的事实')
+        self.assertEqual(value['decisions'], [])
+        sparse = json.loads(memory.fit_summary('```\n{"decisions":["确认了 V2"]}\n```', 200))
+        self.assertEqual(sparse['goal'], '')
+        self.assertEqual(sparse['decisions'], ['确认了 V2'])
+        for invalid in ('{}', '{"goal":" ","facts":[" "]}', '[{"goal":"一"},{"goal":"二"}]', 'plain text'):
+            with self.assertRaises(ValueError):
+                memory.fit_summary(invalid, 100)
+
+    def test_partial_long_turn_resumes_without_rereading_its_saved_prefix(self):
+        history = [{'question': '保留历史', 'reply': '资料' * 6500 + '\x01' * 9000 + '终稿结论'}]
+        read, completed = [], []
+        def summary(model, messages, *, receipt, max_output, **_):
+            self.assertLessEqual(context.message_tokens(messages) + max_output, int(16384 * .8))
+            receipt.update(usage={'prompt_tokens': 7, 'completion_tokens': 3}, requestId='fixture')
+            if messages[0]['content'] != memory.SUMMARY_SYSTEM:
+                return '完成'
+            units = json.loads(messages[-1]['content'])['older_dialogue']
+            read.append(units)
+            if len(read) == 2:
+                return 'invalid'
+            completed.extend(units)
+            return json.dumps({'goal': '保留已核实的信息', 'facts': ['反斜线\\' * 600]}, ensure_ascii=False)
+        with patch.object(provider, 'resolve', return_value={**MODEL, 'contextWindowTokens': 16384}), \
+             patch.object(provider, 'chat', side_effect=summary):
+            with self.assertRaises(provider.ProviderError):
+                self.run_task(history)
+            with server.database() as db:
+                interrupted = db.execute('SELECT * FROM conversation_memory').fetchone()
+            self.assertEqual(interrupted['covered'], len(read[0]))
+            self.assertEqual(interrupted['revision'], 1)
+            self.run_task(history, request='resume-same-turn')
+        expected = memory.units_for(context.history_messages(history), 1)
+        self.assertLess(interrupted['covered'], len(expected))
+        self.assertEqual(read[1][0], read[2][0])
+        self.assertEqual(completed, expected)
+
+    def test_fifteen_incremental_turns_keep_latest_correction_and_exact_fragment_boundary(self):
+        history, covered_units, revisions, checkpoints = [], [], [], []
+        def upstream(model, messages, *, receipt, max_output, **_):
+            receipt.update(usage={'prompt_tokens': 8, 'completion_tokens': 3}, requestId='fixture')
+            self.assertLessEqual(context.message_tokens(messages) + max_output, int(20000 * .8))
+            if messages[0]['content'] != memory.SUMMARY_SYSTEM:
+                self.final_messages = messages
+                return '已处理'
+            payload = json.loads(messages[-1]['content'])
+            previous = json.loads(payload['previous_summary']) if payload['previous_summary'] else {}
+            for unit in payload['older_dialogue']:
+                covered_units.append(unit)
+                if unit['role'] != 'user':
+                    continue
+                if '受众=财务' in unit['text']:
+                    previous['decisions'] = ['受众为财务']
+                if '改为产品' in unit['text']:
+                    previous.update(decisions=['受众为产品'], corrections=['财务→产品'])
+            return '```json\n' + json.dumps(previous or {'goal': '编制培训'}, ensure_ascii=False) + '\n```'
+        with patch.object(provider, 'resolve', return_value={**MODEL, 'contextWindowTokens': 20000}), \
+             patch.object(provider, 'chat', side_effect=upstream):
+            for index in range(15):
+                question = {0: '受众=财务', 7: '更正：受众改为产品'}.get(index, f'第{index + 1}轮补充')
+                history.append({'question': question, 'reply': '原始材料' * 510 + f'结论{index}'})
+                self.run_task(history, request=f'add-{index}')
+                with server.database() as db:
+                    row = db.execute('SELECT covered,revision,summary,transcript FROM conversation_memory').fetchone()
+                self.assertEqual(json.loads(row['transcript']), context.history_messages(history))
+                revisions.append(row['revision'])
+                checkpoints.append(row['covered'])
+        self.assertEqual(revisions, sorted(revisions))
+        self.assertEqual(checkpoints, sorted(checkpoints))
+        self.assertGreater(revisions[-1], 2)
+        all_units = [unit for i, group in enumerate(memory.groups(context.history_messages(history)), 1)
+                     for unit in memory.units_for(group, i)]
+        self.assertEqual(covered_units, all_units[:checkpoints[-1]])
+        self.assertEqual(json.loads(row['summary'])['decisions'], ['受众为产品'])
+        self.assertEqual(json.loads(row['summary'])['corrections'], ['财务→产品'])
 
     def test_failed_summary_keeps_checkpoint_and_original_and_charges_once(self):
         history = self.history()

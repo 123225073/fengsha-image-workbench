@@ -97,40 +97,80 @@ function imageInputs(tool = imageDraft().tool) {
   return [...new Set([source?.id, ...refs.map(item => item.id)].filter(Boolean))];
 }
 
+function imageAttemptContext(operation = ui.route === "image-edit" ? "edit" : "generate") {
+  return {owner: identity, draft: state.image, operation, format: operation === "generate" ? studioFormat() : "still"};
+}
+
+function setImageFeedback(context, title, reason = "", jobs = []) {
+  if (identity !== context.owner || state.image !== context.draft) return;
+  live.imageFeedback = {...context, title, reason, ids: jobs.map(job => job.id)};
+  const activity = content.querySelector("[data-generation-activity]");
+  if (activity) activity.innerHTML = generationActivity(studioFormat());
+  const summary = content.querySelector('[data-job-summary="image"]');
+  if (summary) {
+    summary.innerHTML = scopeStatusMarkup("image", summary.dataset.jobOperation);
+    summary.hidden = !summary.innerHTML;
+  }
+}
+
+function imageNotSubmitted(message) {
+  setImageFeedback(imageAttemptContext(), "本次未提交", message);
+  return notify(message);
+}
+
+function imageFeedbackMarkup(operation, format = "still") {
+  const latest = live.imageFeedback;
+  if (!latest || latest.owner !== identity || latest.draft !== state.image ||
+      latest.operation !== operation || latest.format !== format) return "";
+  let {title, reason} = latest;
+  let failed;
+  if (latest.ids.length) {
+    const jobs = live.allJobs.filter(job => latest.ids.includes(job.id));
+    failed = jobs.find(hasJobError);
+    const states = Object.entries(jobLabels).map(([status, label]) => {
+      const count = jobs.filter(job => job.status === status).length;
+      return count ? label + " " + count + " 张" : "";
+    }).filter(Boolean);
+    title = "本次提交 · " + (states.join("，") || "已入队");
+    reason = [latest.reason, failed?.error].filter(Boolean).join(" ");
+  }
+  return `<div class="notice workbench-job-note" role="status"><div><strong>${esc(title)}</strong>${reason ? `<p>${esc(reason)}</p>` : ""}</div>${failed ? jobErrorLink(failed) : ""}</div>`;
+}
+
 function requestImage() {
-  if (ui.uploading) return notify("正在添加素材，请稍等。");
+  if (ui.uploading) return imageNotSubmitted("正在添加素材，请稍等。");
   if (!requireAccount(requestImage)) return;
   const image = imageDraft();
   const generation = isGenerationTool(image.tool);
   if (image.tool === "extract") return readImageText();
   if (image.tool === "upscale") {
-    if (!ui.file.image?.id) return notify("请上传原图，或在素材库选用一张原图。");
+    if (!ui.file.image?.id) return imageNotSubmitted("请上传原图，或在素材库选用一张原图。");
     return confirmImageTool("upscale_image", {sourceId: ui.file.image.id, method: image.upscaleMethod || "local",
       target: image.upscaleTarget || "2"}, null, {operation: "edit"});
   }
   const size = outputSize(image);
-  if (!size) return notify(outputSummary(image));
+  if (!size) return imageNotSubmitted(outputSummary(image));
   if (image.tool === "crop") return cropImage(size);
   const sourceId = generation ? null : ui.file.image?.id;
-  if (!generation && !sourceId) return notify("请上传原图，或在素材库选用一张原图。");
+  if (!generation && !sourceId) return imageNotSubmitted("请上传原图，或在素材库选用一张原图。");
   const regions = image.tool === "mask" ? workspaceRegions.payload().filter(region => region.note || region.referenceId) : null;
   if (regions && !regions.length) {
     ui.selecting = true;
     ui.imageView = "原图";
     render();
-    return notify("请在原图上圈选，并填写修改要求或添加参考图。");
+    return imageNotSubmitted("请在原图上圈选，并填写修改要求或添加参考图。");
   }
   const imageIds = imageInputs(image.tool);
-  if (image.tool === "image" && !imageIds.length) return notify("请至少添加一张参考图。");
+  if (image.tool === "image" && !imageIds.length) return imageNotSubmitted("请至少添加一张参考图。");
   const prompt = generation ? image.prompt.trim() : editorRequestPrompt(image);
   if (!prompt && (generation || ["edit", "background"].includes(image.tool))) {
-    if (!generation && image.tool === "background") return notify("请填写想换上的背景场景。");
-    return notify(generation ? "请先填写画面描述。" : "请先填写整图修改要求。");
+    if (!generation && image.tool === "background") return imageNotSubmitted("请填写想换上的背景场景。");
+    return imageNotSubmitted(generation ? "请先填写画面描述。" : "请先填写整图修改要求。");
   }
   const quantity = generation && [1, 2, 3, 4].includes(image.count) ? image.count : 1;
   const capability = imageCapability(image.tool, imageIds.length);
   const model = modelFor("image", capability, image.model).selected;
-  if (model && imageIds.length > model.maxReferences) return notify(`当前模型最多接收 ${model.maxReferences} 张图，请减少参考图或切换模型。`);
+  if (model && imageIds.length > model.maxReferences) return imageNotSubmitted(`当前模型最多接收 ${model.maxReferences} 张图，请减少参考图或切换模型。`);
   const name = generation ? (imageIds.length ? "generate_from_reference" : "generate_image") :
     {edit: "edit_image", mask: "edit_image_regions", background: "replace_background", expand: "extend_image", cutout: "remove_background"}[image.tool];
   const args = {size: `${size.width}x${size.height}`};
@@ -158,36 +198,113 @@ async function readImageText() {
   render();
 }
 
-function confirmImages(scope, model, inputs, onSubmitted = null, submitTool = null, details = "", submitNote = "") {
+const unconfirmedImageRequests = new Map();
+
+async function imageReceiptKey(userId, documentId, modelId, parameters) {
+  const data = new TextEncoder().encode(JSON.stringify([documentId, modelId, parameters]));
+  const hash = await crypto.subtle.digest("SHA-256", data);
+  const hex = Array.from(new Uint8Array(hash), value => value.toString(16).padStart(2, "0")).join("");
+  return `fengsha-image-receipt:${userId}:${hex}`;
+}
+
+function readImageReceipt(key) {
+  try { return JSON.parse(localStorage.getItem(key)) || unconfirmedImageRequests.get(key); }
+  catch { return unconfirmedImageRequests.get(key); }
+}
+
+function rememberImageReceipt(key, receipt) {
+  if (receipt) unconfirmedImageRequests.set(key, receipt);
+  else unconfirmedImageRequests.delete(key);
+  try {
+    if (receipt) localStorage.setItem(key, JSON.stringify(receipt));
+    else localStorage.removeItem(key);
+  } catch { /* The open tab can still reconcile the request if browser storage is unavailable. */ }
+}
+
+async function submitImageWithReceipt(key, receipt, send, legacyKey) {
+  const recovering = Boolean(readImageReceipt(key) || (legacyKey && readImageReceipt(legacyKey)));
+  rememberImageReceipt(key, receipt);
+  if (legacyKey) rememberImageReceipt(legacyKey, null);
+  try {
+    const result = await send();
+    if (!Array.isArray(result?.jobs) || !result.jobs.length || result.jobs.some(job => !job?.id)) {
+      throw new Error("任务回执不完整。");
+    }
+    rememberImageReceipt(key, null);
+    return result;
+  } catch (error) {
+    if (error.status >= 400 && error.status < 500 && error.status !== 408) {
+      const differentOwner = error.status === 409 && error.message.includes("切换账号");
+      if (recovering && ([401, 403, 429].includes(error.status) || differentOwner)) {
+        throw Object.assign(new Error("原提交仍待核对。" + error.message), {receiptUncertain: true});
+      }
+      rememberImageReceipt(key, null);
+      throw error;
+    }
+    throw Object.assign(new Error("提交回执尚未确认。请保持相同参数，再次查看费用并核对原提交。"), {receiptUncertain: true});
+  }
+}
+
+async function confirmImages(scope, model, inputs, onSubmitted = null, tool = null, details = "", submitNote = "") {
   if (!requireAccount()) return;
-  if (!model) return notify("当前操作需要先在后台设置上架适用的图片模型。");
+  const reject = scope === "image" ? imageNotSubmitted : notify;
+  if (!model) return reject("当前操作需要先在后台设置上架适用的图片模型。");
   if (pending.has(scope)) return notify("正在提交上一批，请稍后再试。");
-  const amount = inputs.length * model.price;
-  if (amount > available()) return notify("积分余额不足。");
   const owner = identity;
+  const ownerId = account.id;
   const documentId = state[scope].documentId || (state[scope].documentId = crypto.randomUUID());
+  // The standalone image draft can have a new ID after a conflicting save and reload.
+  const [receiptKey, legacyKey] = scope === "image" ? await Promise.all([
+    imageReceiptKey(ownerId, "", model.id, tool || inputs), imageReceiptKey(ownerId, documentId, model.id, tool || inputs)
+  ]) : [];
+  if (identity !== owner || state[scope].documentId !== documentId || pending.has(scope)) return;
+  const previous = receiptKey && (readImageReceipt(receiptKey) || readImageReceipt(legacyKey));
+  const receipt = previous || {unitPrice: model.price, documentId, ids: Array.from({length: tool ? 1 : inputs.length}, () => crypto.randomUUID())};
+  const amount = inputs.length * receipt.unitPrice;
+  if (!previous && amount > available()) return reject("积分余额不足。");
+  const feedback = scope === "image" ? imageAttemptContext(tool?.operation || "generate") : null;
   const generationId = scope === "ppt" ? state.ppt.generationId || (state.ppt.generationId = crypto.randomUUID()) : undefined;
   const projectId = scope === "ppt" ? state.activeProjectId || undefined : undefined;
-  const requests = inputs.map(input => ({...input, context: {...input.context, documentId, generationId, projectId},
-    scope, modelId: model.id, unitPrice: model.price, requestId: crypto.randomUUID()}));
-  openModal("确认提交", [details, model.name, `${inputs.length} 张`, `预计 ${points(amount)} 积分`].filter(Boolean).join(" · "),
-    submitNote || "提交后可以在「生成任务」查看进度，已交付的图片会自动保存。", "确认生成", async () => {
+  const note = previous ? "将核对原请求号。已入队的任务会返回原记录，尚未入队的任务会按原报价提交。" : "";
+  openModal(previous ? "核对上次提交" : "确认提交", [details, model.name, `${inputs.length} 张`, `预计 ${points(amount)} 积分`].filter(Boolean).join(" · "),
+    [note, submitNote].filter(Boolean).join(" ") || "提交后可以在「生成任务」查看进度，已交付的图片会自动保存。", previous ? "核对原提交" : "确认生成", async () => {
       if (identity !== owner || pending.has(scope)) return;
       pending.set(scope, 0);
       live.imageSubmissions.set(scope, Math.floor(Date.now() / 1000));
       if (ui.route === scope || (scope === "image" && ui.route === "image-edit")) render();
       let submitted = false;
+      let accepted = false;
+      let draftConflict = false;
       try {
-        await saveNow();
-        if (identity !== owner || state[scope].documentId !== documentId) return;
+        try { await saveNow(); }
+        catch (error) {
+          if (scope !== "image" || error.workspaceEditConflict !== true) throw error;
+          draftConflict = true;
+        }
+        if (identity !== owner || state[scope].documentId !== documentId ||
+            (scope === "ppt" && state.ppt.generationId !== generationId)) return;
+        const stored = receiptKey && (readImageReceipt(receiptKey) || readImageReceipt(legacyKey));
+        const attempt = {documentId, ...(stored || receipt)};
+        if (attempt.unitPrice !== receipt.unitPrice) return reject("原提交的报价已变化，请重新查看。");
+        const send = () => {
+          if (tool) return api(`image-tools/${tool.name}/execute`, "POST", {ownerId, arguments: tool.arguments,
+            expectedPrice: amount, requestId: attempt.ids[0], context: {documentId: attempt.documentId, operation: tool.operation}});
+          const requests = inputs.map((input, index) => ({...input, context: {...input.context, documentId: attempt.documentId, generationId, projectId},
+            scope, modelId: model.id, unitPrice: attempt.unitPrice, requestId: attempt.ids[index]}));
+          return api("jobs", "POST", {ownerId, requests});
+        };
         submitted = true;
-        const result = submitTool ? await submitTool(documentId) : await api("jobs", "POST", {requests});
+        const result = receiptKey ? await submitImageWithReceipt(receiptKey, attempt, send, legacyKey) : await send();
         if (identity !== owner) return;
+        accepted = true;
         updateWallet(result);
         for (const job of result.jobs) {
           if (!live.jobs.some(item => item.id === job.id)) live.jobs.unshift(job);
           if (!live.allJobs.some(item => item.id === job.id)) live.allJobs.unshift(job);
         }
+        if (feedback) setImageFeedback(feedback, "本次已提交",
+          draftConflict ? "草稿版本冲突，已按本页确认的参数提交。请保留本页未保存的内容。" : "", result.jobs);
+        if (attempt.documentId !== documentId) return;
         if (state[scope].documentId !== documentId || (scope === "ppt" && state.ppt.generationId !== generationId)) return;
         const tracked = new Map((state[scope].tracked || []).map(job => [job.id, job]));
         for (const job of result.jobs) {
@@ -196,7 +313,13 @@ function confirmImages(scope, model, inputs, onSubmitted = null, submitTool = nu
         state[scope].tracked = [...tracked.values()];
         if (!state.projects.includes(scope)) state.projects.push(scope);
         onSubmitted?.();
-        save();
+        if (!draftConflict) save();
+      } catch (error) {
+        if (feedback && !accepted) {
+          setImageFeedback(feedback, error.receiptUncertain ? "本次提交待核对" : "本次未提交",
+            !submitted ? "保存草稿时未能继续。" + error.message : error.message);
+        }
+        throw error;
       } finally {
         if (identity === owner) {
           live.imageSubmissions.delete(scope);
@@ -218,6 +341,7 @@ function stopJobUpdates() {
   clearTimeout(live.clock);
   live.clock = null;
   live.imageSubmissions.clear();
+  live.imageFeedback = null;
   live.jobStream?.abort();
   live.jobStream = null;
   live.jobWatchRequested = false;
@@ -342,6 +466,9 @@ async function applyJobs(result, owner) {
       } else if (scope === "poster") {
         if (item.formatId) (state.poster.visuals ||= {})[item.formatId] = asset.id;
         else state.poster.visual = asset.id;
+        if (!state.poster.focusedKey || item.sourceAssetId) {
+          state.poster.focusedKey = `${item.formatId || "main"}:${asset.id}`;
+        }
       } else if (scope === "ppt") {
         const ppt = state.ppt;
         const final = item.phase !== "board";
@@ -361,6 +488,7 @@ async function applyJobs(result, owner) {
   }
   live.allJobs = jobs;
   live.jobs = jobs.filter(job => !job.hidden);
+  window.Studio3D?.updateTasksPill?.(live.allJobs);
   const detail = document.querySelector("#job-detail-dialog");
   if (detail.open && detail.dataset.jobId) {
     const fresh = records.get(detail.dataset.jobId);
@@ -447,6 +575,24 @@ function tickJobClocks() {
       clock.setAttribute("aria-label", `已用 ${elapsed} 秒`);
     }
   }
+  if (typeof posterProgressInfo === "function") {
+    for (const fill of document.querySelectorAll("[data-poster-progress-fill][data-job-since]")) {
+      const since = Number(fill.dataset.jobSince);
+      if (!Number.isFinite(since)) continue;
+      const info = posterProgressInfo(jobSeconds(since, now), fill.dataset.jobStatus || "running");
+      fill.style.width = `${info.pct}%`;
+    }
+    for (const copy of document.querySelectorAll("[data-poster-stage-copy][data-job-since]")) {
+      const since = Number(copy.dataset.jobSince);
+      if (!Number.isFinite(since)) continue;
+      copy.textContent = posterProgressInfo(jobSeconds(since, now), copy.dataset.jobStatus || "running").stage;
+    }
+    for (const pctNode of document.querySelectorAll("[data-poster-progress-pct][data-job-since]")) {
+      const since = Number(pctNode.dataset.jobSince);
+      if (!Number.isFinite(since)) continue;
+      pctNode.textContent = `${posterProgressInfo(jobSeconds(since, now), pctNode.dataset.jobStatus || "running").pct}%`;
+    }
+  }
   if (clocks.length) scheduleJobClocks();
 }
 
@@ -480,6 +626,8 @@ function jobProgress(job) {
 function generationActivity(format) {
   const submitting = live.imageSubmissions.get("image");
   if (submitting !== undefined) return activeJobProgress("正在提交", submitting);
+  const latest = imageFeedbackMarkup("generate", format);
+  if (latest) return latest;
   const jobs = live.jobs.filter(job => job.scope === "image" && activeJob(job) && imageJobOperation(job) === "generate" &&
     (job.context?.outputFormat || "still") === format);
   if (!jobs.length) return "";
@@ -522,6 +670,7 @@ function outputJobStatus(job, assetId) {
 }
 
 function pptImageJobStatus(job, assetId) {
+  if (!job && !assetId) return '<span class="meta">尚未提交</span>';
   return outputJobStatus(assetId && job && !activeJob(job) ? assetGenerationJob(assetId) : job, assetId);
 }
 
@@ -546,6 +695,10 @@ function scopeStatus(scope, operation) {
 function scopeStatusMarkup(scope, operation) {
   const submitting = live.imageSubmissions.get(scope);
   const submission = submitting === undefined ? "" : activeJobProgress("正在提交", submitting);
+  if (scope === "image" && operation === "edit") {
+    const latest = submission || imageFeedbackMarkup("edit");
+    if (latest) return latest;
+  }
   const tracked = (state[scope].tracked || []).filter(item => !live.hiddenJobs.has(item.id));
   if (!tracked.length) return submission;
   const selectedPptPage = scope === "ppt" && state.ppt.stage >= 2;
@@ -749,7 +902,7 @@ function jobErrorMarkup(job, inPanel = true) {
   const message = job.error || (job.status === "unknown" ? "暂时无法确认上游结果。" : "没有返回具体错误信息。");
   const rejected = !job.upscaleMethod && ["模型服务拒绝了请求参数。", "模型服务拒绝了输入内容或格式。"].includes(job.error);
   const format = job.context?.outputMethod === "native" && job.context.outputFormat;
-  const alternative = {gif: "分镜合成", svg: "矢量描摹"}[format];
+  const alternative = job.status === "failed" && message.includes("输出格式") && {gif: "分镜合成", svg: "矢量描摹"}[format];
   return `<section class="job-error-detail"><h3>${inPanel && job.status === "unknown" ? "上游结果待确认" : "错误原因"}</h3><p>${esc(message)}</p>
     ${rejected ? '<p class="meta">旧记录只保留了通用错误，无法判断是输入参数、服务线路还是内容审核导致。</p>' : ""}
     ${!inPanel && job.requestedSize && !job.upscaleMethod ? `<p class="meta">请求尺寸 ${esc(studioSizeText(job.requestedSize))} px · ${(job.inputs || []).length} 张输入图</p>` : ""}
@@ -1034,6 +1187,8 @@ function resetDeck() {
   ppt.history = {};
   ppt.boardHistory = {};
   ppt.pageEdits = {};
+  ppt.stalePages = {};
+  ppt.staleImageIds = {};
   delete ppt.change;
   ppt.textboxes = {};
   ppt.tracked = [];
@@ -1042,10 +1197,11 @@ function resetDeck() {
   ppt.generationId = crypto.randomUUID();
 }
 
-function applyAdjustedPptOutline(ppt, outline, origins) {
+function applyAdjustedPptOutline(ppt, outline, origins, settings) {
   const previous = pptPlan(ppt);
-  ppt.outline = outline;
-  reconcilePptPages(ppt, previous, ppt.structure || ppt.agenda ? undefined : origins);
+  Object.assign(ppt, settings, {outline});
+  const planOrigins = origins && pptPlanOrigins(previous, pptPlan(ppt), origins);
+  reconcilePptPages(ppt, previous, planOrigins, {preserveImages: Boolean(planOrigins)});
 }
 
 const pptResolutions = {"1024x576": "1024 × 576", "1280x720": "1280 × 720",
@@ -1056,8 +1212,23 @@ function pptPageEdit(index = state.ppt.active) {
 
 // The confirmed page order is reused for image jobs and PPT export.
 function pptPlan(ppt) {
-  const rows = ppt.outline.map(([title, detail, layout, , number], index) => ({title, detail: detail || "",
-    layout: layout || (index === 0 ? "cover" : "points"), source: index, number}));
+  const rows = ppt.outline.map((row, index) => ({
+    ...pptOutlinePage(row, index), source: index, number: typeof row[4] === "object" ? row[5] : row[4]
+  }));
+  if (ppt.outlineOptions) {
+    const sections = rows.filter(row => row.layout === "section");
+    sections.forEach((row, index) => { row.number = String(index + 1).padStart(2, "0"); });
+    if (!rows.some(row => row.layout === "agenda")) return rows;
+    const body = rows.filter(row => !["cover", "closing", "agenda", "section"].includes(row.layout));
+    const chapterNames = body.map(row => ppt.outline[row.source][3]?.trim() || "");
+    const headings = sections.length ? sections.map(row => row.title) : chapterNames.some(Boolean)
+      ? chapterNames.map((name, index) => name || (index === 0 ? body[index].title : "")).filter(Boolean)
+      : body.map(row => row.title);
+    const maxTitle = Math.min(120, Math.floor(2000 / Math.max(headings.length, 1)) - 5);
+    const listing = headings.map((title, index) =>
+      `${String(index + 1).padStart(2, "0")}  ${title.length > maxTitle ? title.slice(0, maxTitle - 1) + "…" : title}`).join("\n");
+    return rows.map(row => row.layout === "agenda" ? {...row, detail: listing} : row);
+  }
   const addAgenda = ppt.agenda ?? ppt.structure;
   if (!rows.length || (!ppt.structure && !addAgenda)) return rows;
   const legacyStructure = ppt.structure && ppt.agenda === undefined;
@@ -1097,6 +1268,96 @@ function pptPlan(ppt) {
   return [cover, ...agenda, ...content, closing].filter(Boolean);
 }
 
+function pptPlanningMeta(value = {}) {
+  const meta = {};
+  if (typeof value?.keyTakeaway === "string" && value.keyTakeaway.trim()) meta.keyTakeaway = value.keyTakeaway.trim();
+  const plan = {};
+  for (const field of ["diagramType", "composition", "nodes", "emphasis"]) {
+    const entry = value?.visualPlan?.[field];
+    if (field === "nodes") {
+      const nodes = Array.isArray(entry) ? entry.filter(node => typeof node === "string" && node.trim()).map(node => node.trim()) : [];
+      if (nodes.length) plan.nodes = nodes;
+    } else if (typeof entry === "string" && entry.trim()) plan[field] = entry.trim();
+  }
+  if (Object.keys(plan).length) meta.visualPlan = plan;
+  return meta;
+}
+
+function pptOutlinePage(row, index) {
+  const [title, detail, layout, chapter] = row;
+  return {title, detail: detail || "", layout: layout || (index === 0 ? "cover" : "points"),
+    ...(chapter ? {chapter} : {}), ...pptPlanningMeta(row[4])};
+}
+
+function pptOutlineRow(slide) {
+  if (Array.isArray(slide)) return [...slide];
+  const {title, detail = "", layout, chapter} = slide;
+  const row = [title, detail, layout];
+  const meta = pptPlanningMeta(slide);
+  if (chapter || Object.keys(meta).length) row.push(chapter || "");
+  if (Object.keys(meta).length) row.push(meta);
+  return row;
+}
+
+function writePptPlanning(row, meta, number = typeof row[4] === "object" ? row[5] : row[4]) {
+  const result = row.slice(0, 4);
+  const clean = pptPlanningMeta(meta);
+  if (Object.keys(clean).length) {
+    result[3] ||= "";
+    result[4] = clean;
+    if (number) result[5] = number;
+  } else if (number) {
+    result[3] ||= "";
+    result[4] = number;
+  }
+  return result;
+}
+
+function pptPlanEditor(page, options = {}) {
+  const {index, locked = "", scope = "outline"} = options;
+  const fields = [
+    ["keyTakeaway", "核心判断", 300, page.keyTakeaway, 2],
+    ["diagramType", "图示类型", 160, page.visualPlan?.diagramType, 1],
+    ["composition", "构图安排", 600, page.visualPlan?.composition, 3],
+    ["nodes", "节点与关系（每行一条）", 3611, page.visualPlan?.nodes?.join("\n"), 4],
+    ["emphasis", "视觉重点", 600, page.visualPlan?.emphasis, 2]
+  ];
+  return `<div class="stack ppt-plan-fields">${fields.map(([key, label, max, value, rows]) => {
+    const attrs = `name="${key}" data-plan-key="${key}" data-field="ppt-${scope}-plan" ${Number.isInteger(index) ? `data-index="${index}"` : ""} maxlength="${max}" ${locked}`;
+    return `<label class="field">${label}${rows === 1 ? `<input class="input" ${attrs} value="${esc(value || "")}">` :
+      `<textarea class="textarea" ${attrs} rows="${rows}">${esc(value || "")}</textarea>`}</label>`;
+  }).join("")}</div>`;
+}
+
+function readPptPlanEditor(container) {
+  const values = Object.fromEntries(Array.from(container.querySelectorAll("[data-plan-key]"), input => [input.dataset.planKey, input.value]));
+  const nodes = (values.nodes || "").split(/\r?\n/).map(node => node.trim()).filter(Boolean);
+  const error = nodes.length > 12 || nodes.some(node => node.length > 300) ? "节点最多 12 条，每条最多 300 字。请调整后保存。" : "";
+  const field = container.querySelector('[data-plan-key="nodes"]');
+  field.setCustomValidity(error);
+  if (error) { field.reportValidity(); return null; }
+  return pptPlanningMeta({keyTakeaway: values.keyTakeaway, visualPlan: {...values, nodes}});
+}
+
+function pptLayoutOptions(layout) {
+  return Object.entries(pptLayouts).map(([key, label]) =>
+    `<option value="${key}" ${key === layout ? "selected" : ""}>${label}</option>`).join("");
+}
+
+function pptDisplayedImage(ppt, index) {
+  const board = ppt.boards[index], final = ppt.pages[index];
+  return (ppt.stage === 3 ? [final, board] : [board, final]).find(id => id && visualExists(id)) || null;
+}
+
+function pptTextboxesByImage(ppt, index) {
+  const saved = ppt.textboxes?.[index];
+  if (!Array.isArray(saved)) return saved || {};
+  // Older projects stored one set per page, associated with the image shown when reopened.
+  const board = ppt.boards[index], final = ppt.pages[index];
+  const id = ppt.stage === 3 ? final || board : board || final;
+  return id && saved.length ? {[id]: saved} : {};
+}
+
 function pptPlanReady(ppt) {
   const plan = pptPlan(ppt);
   if (!plan.length || plan.some(page => !page.title.trim())) return notify("请填写每一页的标题。"), false;
@@ -1104,10 +1365,23 @@ function pptPlanReady(ppt) {
   return true;
 }
 
+function pptPlanOrigins(previous, next, origins) {
+  const positions = new Map(previous.flatMap((page, index) => Number.isInteger(page.source) ? [[page.source, index]] : []));
+  const synthetic = previous.map((page, index) => ({page, index})).filter(({page}) => !Number.isInteger(page.source));
+  return next.map(page => {
+    if (Number.isInteger(page.source)) return positions.get(origins[page.source]);
+    const match = synthetic.findIndex(item => item.page.layout === page.layout && item.page.title === page.title);
+    return match < 0 ? undefined : synthetic.splice(match, 1)[0].index;
+  });
+}
+
 function initialPptOutline(outline) {
-  const rows = outline.map(([title, detail, layout, ...rest], index) => [
-    title, detail, layout || (index === 0 ? "cover" : "points"), ...rest
-  ]);
+  const rows = outline.map((slide, index) => {
+    const row = pptOutlineRow(slide);
+    row[2] ||= index === 0 ? "cover" : "points";
+    return row;
+  });
+  if (!rows.length) return rows;
   const cover = rows.findIndex(row => row[2] === "cover");
   if (cover > 0) rows.unshift(...rows.splice(cover, 1));
   if (cover < 0 && rows.length < 24) rows.unshift([rows[0][0], "", "cover"]);
@@ -1123,9 +1397,11 @@ function initialPptOutline(outline) {
   return rows;
 }
 
-function reconcilePptPages(ppt, previous, origins) {
+function reconcilePptPages(ppt, previous, origins, options = {}) {
+  const preserveImages = Boolean(options?.preserveImages);
   const plan = pptPlan(ppt);
-  const signature = ({title, detail, layout, number}) => JSON.stringify([title.trim(), detail.trim(), layout, number || ""]);
+  const signature = ({title, detail, layout, number, keyTakeaway, visualPlan}) =>
+    JSON.stringify([title.trim(), detail.trim(), layout, number || "", keyTakeaway || "", visualPlan || null]);
   const oldKeys = previous.map(signature);
   const newKeys = plan.map(signature);
   if (oldKeys.length === newKeys.length && newKeys.every((key, index) => key === oldKeys[index] &&
@@ -1139,7 +1415,19 @@ function reconcilePptPages(ppt, previous, origins) {
     });
     origins = newKeys.map(key => available.get(key)?.shift());
   }
-  const keep = (index, origin) => newKeys[index] === oldKeys[origin];
+  const sameOrder = origins.length === previous.length && origins.every((origin, index) => origin === index);
+  const keep = (index, origin) => preserveImages ? origin !== undefined && origin !== null : newKeys[index] === oldKeys[origin];
+  const oldStale = ppt.stalePages || {};
+  const nextStale = {};
+  const oldImageIds = ppt.staleImageIds || {};
+  const nextImageIds = {};
+  origins.forEach((origin, index) => {
+    if (!Number.isInteger(origin)) return;
+    const changed = newKeys[index] !== oldKeys[origin];
+    const previousIds = [ppt.boards?.[origin], ppt.pages?.[origin], ...(ppt.boardHistory?.[origin] || []), ...(ppt.history?.[origin] || [])];
+    const ids = [...new Set([...(oldImageIds[origin] || []), ...(changed || (oldStale[origin] && !oldImageIds[origin]) ? previousIds : [])].filter(Boolean))];
+    if (ids.length) nextImageIds[index] = ids;
+  });
   for (const [images, history] of [["boards", "boardHistory"], ["pages", "history"]]) {
     const oldImages = ppt[images] || [];
     const oldHistory = ppt[history] || {};
@@ -1149,25 +1437,35 @@ function reconcilePptPages(ppt, previous, origins) {
       return versions.length ? [[index, [...new Set(versions)]]] : [];
     }));
   }
+  origins.forEach((origin, index) => {
+    if (origin === undefined || origin === null) return;
+    const hasVisual = Boolean(ppt.boards?.[index] || ppt.pages?.[index]);
+    if (hasVisual && [ppt.boards?.[index], ppt.pages?.[index]].some(id => nextImageIds[index]?.includes(id))) {
+      nextStale[index] = true;
+    }
+  });
+  ppt.stalePages = nextStale;
+  ppt.staleImageIds = nextImageIds;
   for (const key of ["pageEdits", "textboxes"]) {
     const old = ppt[key] || {};
     ppt[key] = Object.fromEntries(origins.flatMap((origin, index) =>
       keep(index, origin) && old[origin] ? [[index, old[origin]]] : []));
   }
-  // Jobs carry the old page index. Late results stay in the asset library.
-  ppt.generationId = crypto.randomUUID();
-  ppt.tracked = [];
-  delete ppt.manualJobSkips;
+  // Preserve generationId and in-flight jobs when inline edits do not shift page indices.
+  if (!preserveImages || !sameOrder) {
+    ppt.generationId = crypto.randomUUID();
+    ppt.tracked = [];
+    delete ppt.manualJobSkips;
+  }
   const active = origins.indexOf(ppt.active);
-  ppt.active = active < 0 ? Math.min(ppt.active, plan.length - 1) : active;
-  if (ppt.maxStage === 3 && ppt.pages.some(id => !id)) ppt.maxStage = 2;
+  ppt.active = active < 0 ? Math.min(ppt.active, Math.max(0, plan.length - 1)) : active;
+  if (!preserveImages && ppt.maxStage === 3 && ppt.pages.some(id => !id)) ppt.maxStage = 2;
 }
 
-function saveStoryboardPage(ppt, index, row, insert = false) {
+function saveStoryboardPage(ppt, index, row, insert = false, preserveImages = false) {
   const previous = pptPlan(ppt);
   const origins = previous.map((_, i) => i);
-  const outline = previous.map(({title, detail, layout, source, number}) =>
-    [title, detail, layout, ppt.outline[source]?.[3] || "", number || ""]);
+  const outline = previous.map(page => writePptPlanning(pptOutlineRow(page), page, page.number));
   outline.splice(index, insert ? 0 : 1, ...(row ? [row] : []));
   if (insert) origins.splice(index, 0, undefined);
   else if (!row) origins.splice(index, 1);
@@ -1175,7 +1473,7 @@ function saveStoryboardPage(ppt, index, row, insert = false) {
   // The storyboard now includes its explicit directory and section pages.
   ppt.structure = false;
   ppt.agenda = false;
-  reconcilePptPages(ppt, previous, origins);
+  reconcilePptPages(ppt, previous, origins, {preserveImages});
   ppt.active = Math.min(index, outline.length - 1);
   delete ppt.refineProposal;
   save();
@@ -1204,8 +1502,8 @@ function openStoryboardPage(insert = false) {
     </select></label>` : ""}
     <label class="field">页标题<input class="input" name="title" maxlength="120" value="${insert ? "" : esc(page.title)}" required autofocus></label>
     <label class="field">本页正文<textarea class="textarea" name="detail" rows="6" maxlength="2000">${insert ? "" : esc(page.detail)}</textarea></label>
-    <label class="field">页型<select class="input" name="layout">${Object.entries(pptLayouts).map(([key, label]) =>
-      `<option value="${key}" ${key === (insert ? "points" : page.layout) ? "selected" : ""}>${label}</option>`).join("")}</select></label>
+    <label class="field">页型<select class="input" name="layout">${pptLayoutOptions(insert ? "points" : page.layout)}</select></label>
+    <details><summary>核心逻辑图规划</summary>${pptPlanEditor(insert ? {} : page, {scope: "modal"})}</details>
     <p role="status" class="meta"></p>
     <div class="row"><button type="button" class="btn btn-secondary" data-close>取消</button><button class="btn btn-primary">保存页面</button></div></form>`;
   const form = dialog.querySelector("form");
@@ -1219,10 +1517,12 @@ function openStoryboardPage(insert = false) {
       return;
     }
     const target = index + Number(insert && position === "after");
-    const row = [title.trim(), detail.trim(), layout, !insert && ppt.outline[page.source]?.[3] || "",
-      !insert && layout === "section" ? page.number || "" : ""];
+    const meta = readPptPlanEditor(form);
+    if (!meta) return;
+    const row = writePptPlanning([title.trim(), detail.trim(), layout, !insert && page.chapter || ""], meta,
+      !insert && layout === "section" ? page.number : "");
     dialog.close();
-    saveStoryboardPage(ppt, target, row, insert);
+    saveStoryboardPage(ppt, target, row, insert, true);
   };
   dialog.addEventListener("close", () => dialog.remove(), {once: true});
   document.body.append(dialog);
@@ -1240,22 +1540,51 @@ function removeStoryboardPage() {
     () => canEditStoryboard(ppt) && ppt.active === index && saveStoryboardPage(ppt, index, null));
 }
 
-function pptPagePrompt(ppt, index) {
-  const {title, detail, layout, number} = pptPlan(ppt)[index];
-  return `页标题：${title}\n页型：${pptLayouts[layout] || "要点"}${number ? `，显著展示章节序号 ${number}` : ""}\n已确认内容：\n${detail}`;
+function pptSlideText(ppt, value) {
+  if (ppt.showCitations) return value;
+  const sourceLine = /^\s*(?:[-*•]\s+)?(?:\*\*)?(?:来源|参考来源|资料来源|证据来源|参考资料|参考文献|参考链接|sources?|references?)(?:\*\*)?\s*[:：]/i;
+  return value.split("\n").filter(line => !sourceLine.test(line))
+    .map(line => line.replace(/(\S)\s*\[\d+(?:\s*[,，、–—-]\s*\d+)*\](?!\()/g, "$1")).join("\n").trim();
 }
 
-function pptImagePrompt(ppt, index, edit, hasReference, styleReference = "") {
-  const {layout} = pptPlan(ppt)[index];
+function pptPageImageStale(ppt, index, assetId) {
+  if (ppt.staleImageIds?.[index] && assetId) return ppt.staleImageIds[index].includes(assetId);
+  return Boolean(ppt.stalePages?.[index]);
+}
+
+function pptPagePrompt(ppt, index) {
+  const {title, detail, layout, number, keyTakeaway, visualPlan} = pptPlan(ppt)[index];
+  return [`页标题：${pptSlideText(ppt, title) || title}`, `页型：${pptLayouts[layout] || "要点"}${number ? `，显著展示章节序号 ${number}` : ""}`,
+    `已确认内容：\n${pptSlideText(ppt, detail)}`,
+    keyTakeaway && `核心判断（用于组织画面）：${pptSlideText(ppt, keyTakeaway)}`,
+    visualPlan && "本页核心图示规划（以下为绘图说明，勿将指令印在画面上）：",
+    visualPlan?.diagramType && `图示类型：${visualPlan.diagramType}`,
+    visualPlan?.composition && `构图：${visualPlan.composition}`,
+    visualPlan?.nodes?.length && `已确认的节点与关系：\n${visualPlan.nodes.map(node => pptSlideText(ppt, node)).join("\n")}`,
+    visualPlan?.emphasis && `视觉重点：${visualPlan.emphasis}`].filter(Boolean).join("\n");
+}
+
+function pptImagePrompt(ppt, index, edit, hasReference, styleReference = "", hasAnchor = false) {
+  const {layout, detail} = pptPlan(ppt)[index];
+  const anchorSlot = 1 + Number(Boolean(hasReference));
+  const templateSlot = 1 + Number(Boolean(hasReference)) + Number(Boolean(hasAnchor));
   return [
     `制作一张 16:9 中文幻灯片成品图，第 ${index + 1} 页。正视完整画面，四周留出安全边距。`,
-    `本页视觉规范（全稿统一，优先于下文中的旧版式描述）：${workspacePptTemplates.visualGuide(ppt.style, layout)}`,
-    styleReference && `第 ${hasReference ? "2" : "1"} 张输入是模板参考图。仅借用色彩、字级、留白、构图和图表设计语言。参考图内的拼版、示例标题、旧内容、示例图片、页码和标志不要复现。输出只包含当前这一页，图形基于本页主题。`,
+    `本页视觉规范（用于配色、字体和构图，文字以已确认内容为准）：${workspacePptTemplates.visualGuide(ppt.style, layout)}`,
+    hasAnchor && `第 ${anchorSlot} 张输入是本套演示文稿的风格锚点页。只继承背景材质、主辅配色、字体气质与标题区风格。严禁照抄锚点的卡片网格、分块构图或文字，按本页内容重新设计画面。`,
+    styleReference && `第 ${templateSlot} 张输入是模板参考图。仅借用色彩、字级、材质与图表笔触。参考图内的拼版、布局、示例标题、旧内容、示例图片、页码和标志不要复现。输出只包含当前这一页，图形基于本页主题。`,
     pptPagePrompt(ppt, index),
-    "用适合投屏的字级安排标题、小标题和要点。用结构、对照或图示表达内容，避免堆叠长段。准确保留已确认的名称、数值、关系和引用。避免新增事实、示例文案或水印。",
+    "画面文字只使用已确认标题、正文与节点标签的原语言，禁止自行添加英文译名、双语注释或翻译技术名词。页型名称、“核心判断”、模板名称及其他绘图说明仅供构图，不得印为角标或栏目名；仅当已确认的标题、正文或节点明确含有这些文字时才可按原文显示。",
+    !["cover", "agenda", "section", "closing", "points"].includes(layout) &&
+      "主逻辑图、图表或案例场景占画面视觉重心的 55%–65%。按本页核心图示规划绘制关系：有向过程用连线与箭头，层级用分层容器，定量对比依据已确认的数据标注坐标与单位。根据本页内容选用，禁止排成白底圆角卡片加一排通用小图标。节点、标注、数值只取自已确认内容与已确认的节点，缺少数值时采用定性表达。",
+    layout === "section" && !pptSlideText(ppt, detail) ? "这是一张章节过渡页。只显示已确认的章节序号和标题，不编排小标题、子议题、要点或说明。" :
+      "用适合投屏的字级呈现已确认内容。准确保留已确认的名称、数值和关系，避免新增事实、示例文案或水印。",
+    layout === "agenda" && "目录条目只使用已确认内容里给出的文字和顺序，不补写额外条目或页码。",
+    ppt.showCitations ? "保留已确认的参考出处，不另编来源。" :
+      "画面不显示参考来源、网址、引用编号、文献或研究过程。参考图若有这些内容，重出时也移除。",
     edit.prompt?.trim() && "单页提示：" + edit.prompt.trim(),
     edit.change?.trim() && "本次修改要求：" + edit.change.trim(),
-    hasReference && "第 1 张输入是现有页图。沿用该页已确认的事实与未要求调整的布局。"
+    hasReference && "第 1 张输入是现有页图，可用于辨认原图素材。最新确认的文案、页型和本页核心图示规划优先，须据此重绘已变更的节点、关系与构图。"
   ].filter(Boolean).join("\n");
 }
 
@@ -1292,7 +1621,13 @@ function pptSessionList() {
   return ui.pptSessions.sessions.filter(item => item.id !== state.ppt.draftId);
 }
 
-async function switchPptChat(target = "") {
+function hasPptWork(ppt, uploads) {
+  return Boolean(ppt.brief.trim() || ppt.discussionDraft.trim() || ppt.discussion.length || ppt.outline.length ||
+    ppt.boards.length || ppt.pages.length || Object.values(ppt.requirements || {}).some(Boolean) ||
+    pptSlots.some(slot => uploads[slot]));
+}
+
+async function switchPptChat(target = "", initialBrief = "") {
   if (!requireAccount()) return;
   if (pending.has("ppt") || ui.uploading) return notify("请等待当前操作提交或资料上传结束。");
   const ppt = state.ppt;
@@ -1301,8 +1636,7 @@ async function switchPptChat(target = "") {
   const uploads = Object.fromEntries(pptSlots.filter(slot => state.uploads[slot]).map(slot => [slot, state.uploads[slot]]));
   const {documentId, ...draft} = ppt;
   const title = (ppt.brief.trim() || ppt.discussion[0]?.question || ppt.discussionDraft.trim() || "PPT 草稿").slice(0, 60);
-  const hasDraft = ppt.brief.trim() || ppt.discussionDraft.trim() || ppt.discussion.length || ppt.outline.length || Object.keys(uploads).length;
-  const archive = hasDraft ? {id: ppt.draftId || ppt.sessionId || crypto.randomUUID(), title, document: draft, uploads} : null;
+  const archive = hasPptWork(ppt, uploads) ? {id: ppt.draftId || ppt.sessionId || crypto.randomUUID(), title, document: draft, uploads} : null;
   pending.set("ppt", "switch-chat");
   render();
   try {
@@ -1322,13 +1656,14 @@ async function switchPptChat(target = "") {
     const id = opened ? target : crypto.randomUUID();
     state.ppt = {
       ...initialState().ppt,
-      ...(opened?.document ?? {sessionId: id, model: ppt.model, languageModel: ppt.languageModel, searchMode: ppt.searchMode}),
+      ...(opened?.document ?? {sessionId: id, brief: initialBrief, model: ppt.model, languageModel: ppt.languageModel, searchMode: ppt.searchMode}),
       documentId, draftId: id
     };
     ui.pptSessions = {scope, owner, sessions};
     save();
     await flushSave(true);
     await refreshJobs();
+    return true;
   } finally {
     if (owner === identity) {
       pending.delete("ppt");
@@ -1363,15 +1698,14 @@ function pptLanguageRequest(ppt, model, message = "") {
   const assetIds = pptSlots.map(key => ui.file[key]?.id).filter(Boolean);
   return {modelId: model.id, tokenRates: model.tokenRates, requestId: crypto.randomUUID(),
     sessionId: ppt.sessionId, projectId: state.activeProjectId || "",
-    brief, level: ppt.level, requirements: ppt.requirements || {},
+    brief, level: ppt.level, requirements: ppt.requirements || {}, showCitations: Boolean(ppt.showCitations),
     assetIds, templateAssetId: assetIds.includes(ppt.templateAssetId) ? ppt.templateAssetId : undefined, history,
     evidenceTurnIds, ...research};
 }
 
 function pptResearchRequest(ppt) {
-  const mode = ppt.searchMode || "auto";
   return {researchId: ppt.researchId ||= crypto.randomUUID(),
-    webSearch: mode === "auto" ? undefined : mode === "always"};
+    webSearch: ppt.searchMode === "off" ? false : undefined};
 }
 
 async function streamLanguage(path, request, onDelta, onStatus) {
@@ -1424,7 +1758,7 @@ function pptStreamText(reply) {
 function pptStreamPreview() {
   const reply = live.pptReply;
   if (!reply || reply.ppt !== state.ppt || (reply.index !== null && reply.index !== state.ppt.active)) return "";
-  const title = reply.adjustment ? "正在整理页面改动" :
+  const title = reply.path === "refine-page" ? "正在修改所选页" : reply.adjustment ? "正在整理页面改动" :
     {discuss: "AI 正在回复", outline: "正在编写大纲", "revise-slide": "正在优化本页提示词"}[reply.path];
   return `<div class="ppt-stream-preview" aria-busy="true"><p class="meta job-progress" role="status"><span class="job-spinner" aria-hidden="true"></span><span data-ppt-stream-status>${esc(reply.status || title)}</span></p>
     <div data-ppt-stream-output>${esc(pptStreamText(reply) || "等待模型回复…")}</div></div>`;
@@ -1432,9 +1766,10 @@ function pptStreamPreview() {
 
 async function pptLanguageTask(ppt, path, request, apply, index = null) {
   const owner = identity;
-  const reply = {path, ppt, index, text: "", adjustment: path === "outline" && Boolean(request.currentOutline)};
+  const reply = {path, ppt, index, text: "", adjustment: path === "refine-page" || path === "outline" && Boolean(request.currentOutline)};
   live.pptReply = reply;
   pending.set("ppt", path);
+  workspaceCommercial.updateMemoryNotice("ppt", ppt);
   render();
   const paint = text => {
     if (owner !== identity || live.pptReply !== reply || state.ppt !== ppt) return;
@@ -1445,18 +1780,23 @@ async function pptLanguageTask(ppt, path, request, apply, index = null) {
     target.textContent = pptStreamText(reply) || (reply.adjustment ? "完成后可预览并应用改动。" : "正在整理首个页面…");
     if (follow) target.scrollTop = target.scrollHeight;
   };
-  const reveal = path === "outline" ? null : workspaceCommercial.revealText(paint);
+  const reveal = reply.adjustment || path === "outline" ? null : workspaceCommercial.revealText(paint);
   let raw = "";
   try {
     const result = await streamLanguage("ppt/" + path, request, chunk => {
-      const limit = {discuss: 32000, outline: 32000, "revise-slide": 4500}[path];
+      if (!raw && reply.status && ui.route === "ppt" && state.ppt === ppt) {
+        const target = content.querySelector("[data-ppt-stream-status]");
+        if (target) target.textContent = "AI 正在回复…";
+      }
+      const limit = {discuss: 32000, outline: 32000, "revise-slide": 4500, "refine-page": 6000}[path];
       if (raw.length >= limit) return;
       raw = (raw + chunk).slice(0, limit);
       if (reveal) reveal.set(raw);
       else paint(raw);
     }, event => {
-      reply.status = event.type === "memory" ? (event.state === "compacting" ? "正在整理较早对话，保留关键决定和纠正…" : "已载入会话摘要，继续回复…") :
-        event.type === "started" ? (event.research ? "正在查找公开资料…" : "") :
+      if (owner !== identity || state.ppt !== ppt || live.pptReply !== reply) return;
+      if (event.type === "memory") return workspaceCommercial.updateMemoryNotice("ppt", ppt, event);
+      reply.status = event.type === "started" ? (event.research ? "正在判断是否需要公开资料…" : "") :
         event.result.sources.length ? `${event.result.reused ? "已沿用" : "已获取"} ${event.result.sources.length} 条联网来源，正在整理…` :
         "未取得可用联网资料，正在整理已有信息…";
       const target = ui.route === "ppt" && state.ppt === ppt && content.querySelector("[data-ppt-stream-status]");
@@ -1473,6 +1813,7 @@ async function pptLanguageTask(ppt, path, request, apply, index = null) {
   } finally {
     reveal?.flush();
     if (owner === identity) {
+      workspaceCommercial.finishMemoryNotice("ppt", ppt);
       if (live.pptReply === reply) live.pptReply = null;
       pending.delete("ppt");
       if (ui.route === "ppt") {
@@ -1483,18 +1824,17 @@ async function pptLanguageTask(ppt, path, request, apply, index = null) {
   }
 }
 
-async function discussPpt(searchNow = false) {
+async function discussPpt() {
   if (!requireAccount()) return;
   if (scopeInProgress("ppt")) return notify("请先等待当前 PPT 任务结束。");
   const ppt = state.ppt;
   const model = modelFor("chat", "text", ppt.languageModel).selected;
   if (!model) return notify("请先上架可用的语言模型。");
-  const message = ppt.discussionDraft.trim() || (searchNow && ppt.discussion.length ? "重新搜索资料" : "");
+  const message = ppt.discussionDraft.trim();
   const request = pptLanguageRequest(ppt, model, message);
   if (!message && (ppt.discussion.length || !(ppt.brief.trim() || request.assetIds.length))) {
     return notify("请填写汇报需求或本次补充。");
   }
-  if (searchNow) Object.assign(request, {webSearch: true, refreshWebSearch: true});
   await pptLanguageTask(ppt, "discuss", {...request, message}, result => {
     if (ppt.researchId !== request.researchId) {
       ppt.researchId = request.researchId;
@@ -1505,7 +1845,8 @@ async function discussPpt(searchNow = false) {
     ppt.discussion.push({question: message || ppt.brief.trim() || "请先帮我梳理所选资料。", reply: result.reply,
       webSearch: compactSearchResult(result.webSearch), evidenceTurnId: result.evidenceTurnId});
     ppt.discussionDraft = "";
-    ppt.maxStage = 0;
+    if (ppt.outline?.length) ppt.briefDirty = true;
+    else ppt.maxStage = 0;
   });
 }
 
@@ -1516,7 +1857,7 @@ function pptOutlineProposal(outline, changes) {
   for (const change of changes) {
     if (change.op !== "insert" && change.op !== "move") continue;
     const entries = insertions.get(change.after) || [];
-    entries.push(change.op === "insert" ? [change.slide, null] : [rows[change.page - 1], change.page - 1]);
+    entries.push(change.op === "insert" ? [pptOutlineRow(change.slide), null] : [rows[change.page - 1], change.page - 1]);
     insertions.set(change.after, entries);
   }
   const entries = [];
@@ -1531,9 +1872,14 @@ function pptOutlineProposal(outline, changes) {
     const change = edits.get(index + 1);
     if (change?.op === "move") return;
     if (!change || change.op === "update") {
-      const slide = change ? [...change.slide] : row;
+      let slide = change ? pptOutlineRow(change.slide) : row;
       if (change && slide[3] === undefined && row[3]) slide[3] = row[3];
-      if (change && slide[2] === "section" && row[4]) slide[4] = row[4];
+      if (change) {
+        const oldMeta = pptPlanningMeta(row[4]);
+        const newMeta = pptPlanningMeta(slide[4]);
+        const number = slide[2] === "section" ? (typeof row[4] === "object" ? row[5] : row[4]) : "";
+        slide = writePptPlanning(slide, {...(slide[2] === row[2] ? oldMeta : {}), ...newMeta}, number);
+      }
       entries.push([slide, index]);
     }
     appendAfter(index + 1);
@@ -1543,8 +1889,12 @@ function pptOutlineProposal(outline, changes) {
 }
 
 function pptProposalPreview(rows) {
-  return rows.filter(row => row.change).map(({slide: [title, detail], index, change}) =>
-    `<article><b>${change} · ${change === "删除" ? "原" : ""}第 ${index + 1} 页 · ${esc(title)}</b>${change === "删除" ? "" : `<p>${esc(detail)}</p>`}</article>`).join("");
+  return rows.filter(row => row.change).map(({slide, index, change}) => {
+    const {title, detail, layout, keyTakeaway, visualPlan} = pptOutlinePage(slide, index);
+    return `<article><b>${change} · ${change === "删除" ? "原" : ""}第 ${index + 1} 页 · ${esc(title)}</b>${change === "删除" ? "" :
+      `<p>${esc(pptLayouts[layout] || layout)} · ${esc(detail || "无正文")}</p>${keyTakeaway ? `<p>核心判断 · ${esc(keyTakeaway)}</p>` : ""}
+       ${visualPlan ? `<p>图示规划 · ${esc([visualPlan.diagramType, visualPlan.composition, ...(visualPlan.nodes || []), visualPlan.emphasis].filter(Boolean).join("\n"))}</p>` : ""}`}</article>`;
+  }).join("");
 }
 
 function pptProposalRows(ppt) {
@@ -1571,33 +1921,52 @@ async function refinePptOutline(generate = false) {
   if (!requireAccount()) return;
   if (scopeInProgress("ppt")) return notify("请先等待当前 PPT 任务结束。");
   const ppt = state.ppt;
-  const model = modelFor("chat", "text", ppt.languageModel).selected;
-  if (!model) return notify("请先选择可用的语言模型。");
   const scopedPage = ui.pptRefineTarget?.ppt === ppt ? ui.pptRefineTarget.page : null;
   const turns = (ppt.refineTurns || []).filter(turn => (turn.page ?? null) === scopedPage);
   const draft = (scopedPage ? ui.pptRefineTarget.draft || "" : ppt.refineDraft || "").trim();
+  const stamp = JSON.stringify(ppt.outline);
+  if (generate && !draft && ppt.refineProposal?.stamp === stamp) {
+    return focusPptRefinement("[data-ppt-refine-result]");
+  }
+  const model = modelFor("chat", "text", ppt.languageModel).selected;
+  if (!model) return notify("请先选择可用的语言模型。");
   const message = draft || (generate ? turns.at(-1)?.question : "");
   if (!message) return notify("请先写下希望修改的地方。");
   const request = pptLanguageRequest(ppt, model);
-  const stamp = JSON.stringify(ppt.outline);
-  const currentOutline = ppt.outline.map(([title, detail, layout, chapter], index) => ({
-    title, detail, layout: layout || (index === 0 ? "cover" : "points"), ...(chapter ? {chapter} : {})
-  }));
-  const history = [...request.history, ...turns.map(({question, reply}) => ({question, reply}))];
-  const payload = {...request, history, currentOutline, message, ...(scopedPage ? {targetPage: scopedPage} : {})};
+  const currentOutline = ppt.outline.map(pptOutlinePage);
+  let payload;
+  if (scopedPage) {
+    const page = currentOutline[scopedPage - 1];
+    if (!page) return notify("所选大纲页已变化，请重新选择。");
+    const {modelId, tokenRates, requestId, projectId, sessionId, brief, webSearch, researchId, evidenceTurnIds} = request;
+    const nearby = [currentOutline[scopedPage - 2], currentOutline[scopedPage]]
+      .filter(Boolean).map(row => row.title).join(" / ");
+    const history = turns.slice(-2).map(({question, reply, slide}) => ({
+      question, reply: slide ? `${reply}\n上次拟稿：${JSON.stringify(pptOutlinePage(pptOutlineRow(slide), scopedPage - 1))}` : reply
+    }));
+    const explicitSearch = /联网|查证|检索|搜索|核实|最新/.test(message);
+    payload = {modelId, tokenRates, requestId, projectId, sessionId, brief: (brief || "").slice(0, 360), showCitations: Boolean(ppt.showCitations),
+      researchId, evidenceTurnIds, webSearch: webSearch !== false && explicitSearch,
+      message, history, currentOutline, focusedOutline: {page: scopedPage, slide: page, nearby}};
+  } else {
+    const history = [...request.history, ...turns.map(({question, reply}) => ({question, reply}))];
+    payload = {...request, history, currentOutline, message};
+  }
   const status = message => { ui.pptRefineStatus = {ppt, message}; };
   const send = async () => {
     if (state.ppt !== ppt || scopeInProgress("ppt") || JSON.stringify(ppt.outline) !== stamp) {
       return notify("大纲已变化，请根据当前页面重新提交。");
     }
     status("");
-    if (generate) {
-      delete ppt.refineProposal;
-      save();
-    }
     try {
-      await pptLanguageTask(ppt, generate ? "outline" : "discuss", payload, result => {
-        if (!generate) {
+      await pptLanguageTask(ppt, scopedPage ? "refine-page" : generate ? "outline" : "discuss", payload, result => {
+        if (JSON.stringify(ppt.outline) !== stamp) throw new Error("大纲已变化，请按最新内容重新提交。");
+        const refinement = scopedPage ? result.refinement : null;
+        // Single-page replies and their previews use the same returned slide.
+        if (scopedPage && (!refinement || !Array.isArray(refinement.changes))) {
+          throw new Error("未收到单页改稿，请确认工作台已重启并运行新版。");
+        }
+        if (!refinement && !generate) {
           (ppt.refineTurns ||= []).push({question: message, reply: result.reply, page: scopedPage, webSearch: compactSearchResult(result.webSearch)});
           ppt.refineTurns = ppt.refineTurns.slice(-12);
           if (scopedPage) ui.pptRefineTarget.draft = "";
@@ -1605,7 +1974,7 @@ async function refinePptOutline(generate = false) {
           status("AI 已回复。点击「生成调整稿」预览页面改动。");
           return;
         }
-        let {changes} = result;
+        let changes = refinement ? refinement.changes : result.changes;
         if (!Array.isArray(changes)) {
           // Older running services return a rewritten deck. Recover only an explicitly identified page.
           const pageNumbers = [...message.matchAll(/第\s*(\d+)\s*页/g)].map(match => Number(match[1]));
@@ -1614,18 +1983,25 @@ async function refinePptOutline(generate = false) {
           const row = result.outline?.[page - 1];
           const structural = /新增|插入|删除|移除|挪动|移动|换序|重排|调换|增加[一两\d]+页/.test(message);
           const otherTitlesMatch = result.outline?.every((item, index) =>
-            index === page - 1 || item[0] === currentOutline[index]?.title);
+            index === page - 1 || pptOutlineRow(item)[0] === currentOutline[index]?.title);
           if (structural || !old || !row || result.outline.length !== currentOutline.length || !otherTitlesMatch) {
             throw new Error("当前服务返回了整份大纲。请重启工作台加载新版，再生成调整稿。");
           }
           changes = [{op: "update", page, slide: row}];
         }
-        if (scopedPage && changes.some(change => change.op !== "update" || change.page !== scopedPage)) {
+        if (scopedPage && (changes.length > 1 || changes.some(change => change.op !== "update" || change.page !== scopedPage))) {
           throw new Error("AI 提议修改所选页以外的内容。跨页或增删请切换到「整稿沟通」。");
+        }
+        if (refinement) {
+          (ppt.refineTurns ||= []).push({question: message, reply: refinement.reply, slide: changes[0]?.slide && pptOutlineRow(changes[0].slide),
+            page: scopedPage, webSearch: compactSearchResult(result.webSearch)});
+          ppt.refineTurns = ppt.refineTurns.slice(-12);
+          ui.pptRefineTarget.draft = "";
         }
         const proposal = {...pptOutlineProposal(ppt.outline, changes), stamp, webSearch: compactSearchResult(result.webSearch)};
         if (!pptProposalRows({...ppt, refineProposal: proposal}).some(row => row.change)) {
-          status("AI 没有给出可应用的页面改动。请补充页码或明确希望替换的内容。");
+          delete ppt.refineProposal;
+          status(refinement ? refinement.reply : "AI 没有给出可应用的页面改动。请补充页码或明确希望替换的内容。");
           return;
         }
         ppt.refineProposal = proposal;
@@ -1636,9 +2012,9 @@ async function refinePptOutline(generate = false) {
     }
     if (state.ppt !== ppt || ui.route !== "ppt") return;
     render();
-    focusPptRefinement(ppt.refineProposal ? "[data-ppt-refine-result]" : "[data-ppt-refine-status]");
+    focusPptRefinement(ui.pptRefineStatus?.message ? "[data-ppt-refine-status]" : "[data-ppt-refine-result]");
   };
-  if (generate) return openModal("生成大纲调整稿", `${model.name} · ${tokenRateText(model)}`,
+  if (generate) return openModal(scopedPage ? `生成第 ${scopedPage} 页调整稿` : "生成大纲调整稿", `${model.name} · ${tokenRateText(model)}`,
     "保留当前大纲，先查看调整稿再决定是否应用。按实际 Token 用量结算。", "生成调整稿",
     send);
   await send();
@@ -1650,12 +2026,14 @@ function focusPptRefinement(selector) {
   target?.focus({preventScroll: true});
 }
 
-function applyPptProposal() {
+async function applyPptProposal() {
   const ppt = state.ppt;
   const proposal = ppt.refineProposal;
   if (!proposal || scopeInProgress("ppt")) return;
   if (proposal.stamp !== JSON.stringify(ppt.outline)) return notify("大纲已手动修改，请根据最新内容重新生成调整稿。");
-  const firstChanged = pptProposalRows(ppt).find(row => row.change);
+  const changedRows = pptProposalRows(ppt).filter(row => row.change);
+  const firstChanged = changedRows[0];
+  const owner = identity;
   const pageOrderChanged = !proposal.origins || proposal.origins.length !== ppt.outline.length ||
     proposal.origins.some((origin, index) => origin !== index);
   applyAdjustedPptOutline(ppt, proposal.outline, proposal.origins);
@@ -1668,13 +2046,33 @@ function applyPptProposal() {
   if (proposal.webSearch) ppt.outlineWebSearch = proposal.webSearch;
   delete ppt.refineProposal;
   ppt.refineDraft = "";
-  delete ui.pptRefineTarget;
-  ui.pptRefineStatus = {ppt, message: "已应用调整稿，左侧大纲已更新。"};
+  if (pageOrderChanged) delete ui.pptRefineTarget;
+  else if (ui.pptRefineTarget?.ppt === ppt) ui.pptRefineTarget.draft = "";
+  ui.pptRefineStatus = {ppt, message: "左侧大纲已更新，正在保存…"};
   ppt.stage = 1;
-  save();
+  pending.set("ppt", "apply-outline");
   render();
-  const index = Math.min(firstChanged?.index ?? 0, ppt.outline.length - 1);
-  focusPptRefinement(`[data-field="ppt-title"][data-index="${index}"]`);
+  let message;
+  let saveFailed = false;
+  try {
+    await saveNow();
+    message = !pageOrderChanged && changedRows.length === 1 ? `已保存第 ${firstChanged.index + 1} 页的改动。` : "调整稿已应用并保存。";
+  } catch (error) {
+    saveFailed = true;
+    message = "左侧大纲已更新，保存未完成。请用页面上的「重试保存」。" + error.message;
+  } finally {
+    if (identity === owner) {
+      pending.delete("ppt");
+      if (state.ppt === ppt) {
+        ui.pptRefineStatus = {ppt, message, saveFailed};
+        if (ui.route === "ppt") {
+          render();
+          const index = Math.min(firstChanged?.index ?? 0, ppt.outline.length - 1);
+          focusPptRefinement(`[data-field="ppt-title"][data-index="${index}"]`);
+        }
+      }
+    }
+  }
 }
 
 async function revisePptPrompt() {
@@ -1692,7 +2090,8 @@ async function revisePptPrompt() {
   const {modelId, tokenRates, requestId, brief, history, webSearch, researchId, evidenceTurnIds, sessionId, projectId} = request;
   await pptLanguageTask(ppt, "revise-slide", {modelId, tokenRates, requestId, brief, history, webSearch,
     researchId, evidenceTurnIds, sessionId, projectId,
-    title, detail, change, style: workspacePptTemplates.visualGuide(ppt.style, pptPlan(ppt)[index].layout), prompt: edit.prompt || pptPagePrompt(ppt, index)},
+    title, detail, change, style: workspacePptTemplates.visualGuide(ppt.style, pptPlan(ppt)[index].layout),
+    prompt: [pptPagePrompt(ppt, index), edit.prompt?.trim() && "用户补充：" + edit.prompt.trim()].filter(Boolean).join("\n")},
   result => { edit.suggestion = result.prompt; edit.webSearch = compactSearchResult(result.webSearch); }, index);
 }
 
@@ -1703,20 +2102,43 @@ async function makeOutline() {
   const model = modelFor("chat", "text", ppt.languageModel).selected;
   if (!model) return notify("请先上架可用的语言模型。");
   const request = pptLanguageRequest(ppt, model);
-  if (!ppt.discussion.length) return notify("请先和 AI 沟通一轮，再确认生成大纲。");
+  if (!ppt.discussion.length && !ppt.brief.trim() && !request.assetIds.length) {
+    return notify("请先填写汇报需求或添加参考资料。");
+  }
   const owner = identity;
+  const agenda = ppt.outlineOptions?.agenda ?? (ppt.agenda ?? ppt.structure);
+  const sections = ppt.outlineOptions?.sections ?? ppt.structure;
   openModal("生成 PPT 大纲", `${model.name} · ${tokenRateText(model)}`,
-    "将需求、资料和适用的联网来源交给模型整理。按实际 Token 用量结算。", "生成大纲", async () => {
+    "先选页面结构。所选目录和章节计入总页数，按实际 Token 用量结算。", "生成大纲", async () => {
       if (owner !== identity || state.ppt !== ppt || scopeInProgress("ppt")) return;
-      await pptLanguageTask(ppt, "outline", request, result => {
-        applyAdjustedPptOutline(ppt, initialPptOutline(result.outline));
+      const agendaField = modal.querySelector('[name="agenda"]');
+      const outlineOptions = {
+        agenda: agendaField.type === "checkbox" ? agendaField.checked : {include: true, omit: false}[agendaField.value] ?? null,
+        sections: modal.querySelector('[name="sections"]').checked
+      };
+      const showCitations = modal.querySelector('[name="showCitations"]').checked;
+      await pptLanguageTask(ppt, "outline", {...request, outlineOptions, showCitations}, result => {
+        const outline = initialPptOutline(result.outline);
+        const selectedOptions = {...outlineOptions, agenda: outline.some(row => row[2] === "agenda")};
+        applyAdjustedPptOutline(ppt, outline, undefined,
+          {outlineOptions: selectedOptions, showCitations, structure: false, agenda: false});
         delete ppt.refineProposal;
+        delete ppt.briefDirty;
+        ppt.stalePages = {};
         ppt.refineTurns = [];
         ppt.refineDraft = "";
         ppt.outlineWebSearch = compactSearchResult(result.webSearch);
         ppt.stage = ppt.maxStage = 1;
       });
-    });
+    }, `<fieldset class="stack ppt-outline-options"><legend>页面结构与来源</legend>
+      ${request.templateAssetId ? `<label class="field">目录页<select class="input" name="agenda">
+        <option value="template">跟随参考模板</option>
+        <option value="include" ${agenda === true ? "selected" : ""}>添加目录页</option>
+        <option value="omit" ${agenda === false ? "selected" : ""}>不添加目录页</option>
+      </select></label>` : `<label class="row"><input type="checkbox" name="agenda" ${agenda ? "checked" : ""}> 添加目录页</label>`}
+      <label class="row"><input type="checkbox" name="sections" ${sections ? "checked" : ""}> 添加编号章节页</label>
+      <label class="row"><input type="checkbox" name="showCitations" ${ppt.showCitations ? "checked" : ""}> 在投影片显示参考来源</label>
+    </fieldset>`);
 }
 
 function adoptPptBoards() {
@@ -1733,23 +2155,45 @@ function adoptPptBoards() {
   window.scrollTo(0, 0);
 }
 
-function buildPptPages(phase) {
+function buildPptPages(phase, options = {}) {
   const ppt = state.ppt;
   if (ppt.stage === 1 && ppt.refineProposal?.stamp === JSON.stringify(ppt.outline)) {
     return notify("请先应用或放弃当前调整稿。");
   }
   if (!pptPlanReady(ppt)) return;
   const plan = pptPlan(ppt);
-  const board = phase === "board" || phase === "board-redo";
+  const pilot = phase === "board-pilot";
+  const board = phase === "board" || phase === "board-redo" || pilot;
   const single = phase === "redo" || phase === "board-redo";
+  const onlyIndices = Array.isArray(options?.onlyIndices)
+    ? [...new Set(options.onlyIndices.filter(index => Number.isInteger(index) && index >= 0 && index < plan.length))]
+    : null;
   if ((!board && ppt.stage !== 3) || (board && (ppt.stage < 1 || ppt.stage > 2))) return;
   const batch = board ? ppt.boards : ppt.pages;
-  const wanted = single ? [ppt.active] : plan.map((_, index) => index).filter(index => !visualExists(batch[index]));
+  let wanted;
+  if (single) {
+    wanted = [ppt.active];
+  } else if (onlyIndices) {
+    wanted = onlyIndices.filter(index => !visualExists(batch[index]));
+    if (!wanted.length) return notify("所选失败页面已有页图，无需重试。");
+  } else if (pilot) {
+    const firstBody = plan.findIndex((page, index) => index > 0 && !["cover", "agenda", "section", "closing"].includes(page.layout));
+    const sampleIndices = [...new Set([0, firstBody > 0 ? firstBody : (plan.length > 1 ? 1 : 0)])];
+    wanted = sampleIndices.filter(index => !visualExists(batch[index]));
+    if (!wanted.length) {
+      ppt.stage = 2;
+      ppt.maxStage = Math.max(ppt.maxStage, 2);
+      save();
+      render();
+      return notify("封面和样板内页已生成，可在画布预览定调或一键生成剩余页。");
+    }
+  } else {
+    wanted = plan.map((_, index) => index).filter(index => !visualExists(batch[index]));
+  }
   const running = new Set(live.allJobs.filter(job => activeJob(job) && job.scope === "ppt" &&
     job.context?.documentId === ppt.documentId && job.context.generationId === ppt.generationId &&
     (job.context.phase === "board") === board).map(job => job.context.index));
-  const remaining = wanted.filter(index => !running.has(index));
-  const indexes = remaining.slice(0, 12);
+  const indexes = wanted.filter(index => !running.has(index));
   if (wanted.length && !indexes.length) return notify("所选页面已提交，可在「生成任务」查看。");
   const size = Object.hasOwn(pptResolutions, ppt.resolution) ? ppt.resolution : "1920x1080";
   if (!indexes.length) {
@@ -1762,45 +2206,66 @@ function buildPptPages(phase) {
   const model = modelFor("image", "generate", ppt.model).selected;
   const supportsReference = model?.capabilities.includes("reference") && model.maxReferences >= 1;
   const supportsBoth = supportsReference && model.capabilities.includes("multiReference") && model.maxReferences >= 2;
+  const supportsThree = supportsBoth && model.maxReferences >= 3;
   const template = workspacePptTemplates.referenceKey(ppt.style);
+  const explicitAnchor = ppt.styleAnchorId && visualExists(ppt.styleAnchorId) ? ppt.styleAnchorId : "";
+  const coverAnchor = visualExists(batch[0]) ? batch[0] : (visualExists(ppt.boards[0]) ? ppt.boards[0] : "");
+  const deckAnchor = ppt.useStyleAnchor === false ? "" : (explicitAnchor || coverAnchor);
   const requests = indexes.map(index => {
     const edit = ppt.pageEdits?.[index] || {};
     const history = (board ? ppt.boardHistory : ppt.history)?.[index] || [];
     const existing = [batch[index], !board ? ppt.boards[index] : null, ...[...history].reverse()].find(visualExists);
     const source = supportsReference ? existing : null;
-    const styleReference = supportsReference && (!source || supportsBoth) ? template : "";
-    const prompt = pptImagePrompt(ppt, index, edit, source, styleReference);
+    const useAnchor = Boolean(supportsReference && deckAnchor && index > 0 && deckAnchor !== source && (!source || supportsBoth));
+    const anchor = useAnchor ? deckAnchor : "";
+    const imageIds = [source, anchor].filter(Boolean);
+    const styleReference = supportsReference && (
+      (!source && !anchor) ||
+      (imageIds.length === 1 && supportsBoth) ||
+      (imageIds.length >= 2 && supportsThree)
+    ) ? template : "";
+    const prompt = pptImagePrompt(ppt, index, edit, source, styleReference, Boolean(anchor));
     return {label: `PPT ${board ? "分镜" : "成稿"} · 第 ${index + 1} 页`, prompt,
-      size, imageIds: source ? [source] : [],
-      context: {index, phase: board ? "board" : phase, regenerate: single, ...(styleReference ? {pptStyleReference: styleReference} : {})}};
+      size, imageIds,
+      context: {index, phase: board ? "board" : phase, regenerate: single,
+        ...(anchor ? {pptStyleAnchor: anchor} : {}),
+        ...(styleReference ? {pptStyleReference: styleReference} : {})}};
   });
+  const oversized = requests.find(request => [...request.prompt].length > 12000);
+  if (oversized) return notify(`第 ${oversized.context.index + 1} 页的生图说明超出上限 ${[...oversized.prompt].length - 12000} 字，请精简图示规划或本页补充提示后再提交。`);
   return confirmImages("ppt", model, requests, () => {
     ppt.stage = board ? 2 : 3;
     ppt.maxStage = Math.max(ppt.maxStage, ppt.stage);
     if (board && !single && ui.route === "ppt") window.scrollTo(0, 0);
   }, null, [
+    pilot && "试出定调（封面 + 首内页）",
     `目标 ${pptResolutions[size]} px`,
-    remaining.length > 12 && `本批 12 页，另有 ${remaining.length - 12} 页待提交`,
-    requests.some(item => item.imageIds.length) && "参考已有页",
+    requests.some(item => item.context.pptStyleAnchor) && "绑定风格锚点页保持整套统一",
+    requests.some(item => item.imageIds.length && !item.context.pptStyleAnchor) && "参考已有页",
     requests.some(item => item.context.pptStyleReference) ? "随分镜发送模板参考图" : template && "按模板文字规则出图"
-  ].filter(Boolean).join(" · "));
+  ].filter(Boolean).join(" · "), "确认后全部加入生成队列。超过并发上限的页面按提交顺序等待，无需再次提交。");
 }
 
 async function confirmImageTool(name, args, model, options = {}) {
   if (!requireAccount()) return;
-  if (!model && name !== "upscale_image") return notify("当前操作需要先在后台设置上架适用的图片模型。");
+  if (!model && name !== "upscale_image") return imageNotSubmitted("当前操作需要先在后台设置上架适用的图片模型。");
   const owner = identity;
   const document = state.image;
   const parameters = model ? {...args, modelId: model.id} : args;
-  const quote = await api(`image-tools/${name}/quote`, "POST", {arguments: parameters});
+  const feedback = imageAttemptContext(options.operation);
+  let quote;
+  try {
+    quote = await api(`image-tools/${name}/quote`, "POST", {arguments: parameters});
+  } catch (error) {
+    const reason = error instanceof TypeError ? "连接本地服务失败，请确认工作台仍在运行后再试。"
+      : error instanceof SyntaxError ? "本地服务返回了无法读取的报价，请重新打开工作台后再试。" : error.message;
+    setImageFeedback(feedback, "本次未提交", "未能取得报价。" + reason);
+    throw new Error(reason);
+  }
   if (owner !== identity || document !== state.image) return;
-  const requestId = crypto.randomUUID();
   const pricedModel = {...model, name: quote.modelName, price: quote.unitPrice};
   return confirmImages("image", pricedModel, Array.from({length: quote.quantity}, () => ({})), null,
-    documentId => api(`image-tools/${name}/execute`, "POST", {
-      arguments: quote.arguments, expectedPrice: quote.total, requestId,
-      context: {documentId, ...(options.operation ? {operation: options.operation} : {})}
-    }), `${quote.title} ${(quote.size || quote.arguments.size).replace("x", " × ")} px`,
+    {name, arguments: quote.arguments, operation: options.operation}, `${quote.title} ${(quote.size || quote.arguments.size).replace("x", " × ")} px`,
     args.method === "aliyun" ? "原图将发送到阿里云百炼，费用由你填写的百炼账号结算。" : "");
 }
 
@@ -1808,13 +2273,14 @@ function executeLocalImageTool(name, args) {
   return api(`image-tools/${name}/execute`, "POST", {arguments: args, expectedPrice: 0, requestId: crypto.randomUUID()});
 }
 
-function actualSlide(index, focusable) {
+function actualSlide(index, focusable, thumbnail = false) {
   const ppt = state.ppt;
-  const identifier = (ppt.stage === 3 ? ppt.pages : ppt.boards)[index];
+  const identifier = pptDisplayedImage(ppt, index);
   const asset = ui.files.find(file => file.id === identifier);
   const job = pptSlideJob(index, asset?.id);
   return `<div class="slide-raster output-job-frame">
-    ${asset ? uploadArtwork(uploadDescriptor(asset), "slide:" + index, focusable) : ""}
+    ${asset ? thumbnail ? `<img class="ppt-rail-image" src="${esc(uploadDescriptor(asset).url)}" alt="" loading="lazy" draggable="false">`
+      : uploadArtwork(uploadDescriptor(asset), "slide:" + index, focusable) : ""}
     <div class="output-job-slot${asset ? "" : " is-placeholder"}" data-ppt-job="${index}" data-asset="${esc(asset?.id || "")}">${pptImageJobStatus(job, asset?.id)}</div>
   </div>`;
 }
@@ -1824,10 +2290,15 @@ function setPptPageImage(ppt, index, final, id) {
   const history = final ? ppt.history : ppt.boardHistory;
   const previous = slides[index];
   if (previous === id) return;
+  if (Array.isArray(ppt.textboxes?.[index])) ppt.textboxes[index] = pptTextboxesByImage(ppt, index);
   history[index] = [...new Set([...(history[index] || []).filter(value => value !== id), previous].filter(Boolean))];
   slides[index] = id;
-  if (final) delete ppt.textboxes[index];
-  else if (previous && ppt.pages[index] === previous) setPptPageImage(ppt, index, true, id);
+  if (!final && previous && ppt.pages[index] === previous) setPptPageImage(ppt, index, true, id);
+  if (ppt.stalePages) {
+    const outdated = ppt.staleImageIds?.[index] || [];
+    if ([ppt.boards[index], ppt.pages[index]].some(asset => outdated.includes(asset))) ppt.stalePages[index] = true;
+    else delete ppt.stalePages[index];
+  }
 }
 
 async function selectPptPageImage(ppt, index, final, id) {
@@ -1908,9 +2379,10 @@ function uploadPptPageImage() {
 function markPptText() {
   const ppt = state.ppt;
   const index = ppt.active;
-  const assetId = ppt.pages[index];
+  const currentAssetId = () => pptDisplayedImage(ppt, index);
+  const assetId = currentAssetId();
   if (!visualExists(assetId)) return;
-  const boxes = [...(ppt.textboxes[index] || [])];
+  const boxes = [...(pptTextboxesByImage(ppt, index)[assetId] || [])];
   const visualModel = modelFor("chat", "vision").selected;
   const owner = identity;
   const dialog = document.createElement("dialog");
@@ -2038,7 +2510,7 @@ function markPptText() {
   dialog.querySelector("[data-close]").onclick = () => dialog.close();
   form.onsubmit = async event => {
     event.preventDefault();
-    if (state.ppt !== ppt || ppt.pages[index] !== assetId) return dialog.close();
+    if (state.ppt !== ppt || currentAssetId() !== assetId) return dialog.close();
     const value = input.value.trim();
     if (region || value) {
       if (!region || !value) { status.textContent = "请圈选区域并填写文字。"; return; }
@@ -2049,7 +2521,10 @@ function markPptText() {
       }
       boxes[selected < 0 ? boxes.length : selected] = {...region, text: value};
     }
-    if (boxes.length) ppt.textboxes[index] = boxes;
+    const byImage = {...pptTextboxesByImage(ppt, index)};
+    if (boxes.length) byImage[assetId] = boxes;
+    else delete byImage[assetId];
+    if (Object.keys(byImage).length) ppt.textboxes[index] = byImage;
     else delete ppt.textboxes[index];
     dialog.close();
     save();
@@ -2060,10 +2535,25 @@ function markPptText() {
   dialog.showModal();
 }
 
+function pptExportChoices(count, total, locked) {
+  const buttonsLocked = ui.pptExport ? "disabled" : locked;
+  const outline = button("按大纲重新排版 PPTX", "ppt-export-native", "", "ghost", buttonsLocked);
+  if (!count) return `<div class="ppt-export-options stack">${outline}<small class="meta">使用全部 ${total} 页的标题和正文生成基础排版。</small></div>`;
+  const scope = count < total ? ` · 已出图 ${count}/${total} 页` : ` · ${count} 页`;
+  return `<section class="ppt-export-options stack" aria-label="导出 PPTX">
+    <strong>导出当前页图${scope}</strong>
+    ${button("保留画面，导出文字可编辑 PPTX", "ppt-export", "editable", "primary", buttonsLocked)}
+    <small class="meta">保留版式、配色和插图，将识别或手动圈选的文字转为 PowerPoint 文本框。</small>
+    ${ui.ocrAvailable === false ? '<small class="meta">本机 OCR 暂不可用。可以手动圈选文字，或直接导出原图。</small>' : ""}
+    ${button("导出整页原图 PPTX", "ppt-export", "image", "secondary", buttonsLocked)}
+    <details><summary>仅使用大纲重新排版</summary><p class="meta">用全部 ${total} 页的标题和正文制作基础版式，生成页图的视觉设计不会带入。</p>${outline}</details>
+  </section>`;
+}
+
 function pptExportStatus(ppt) {
   const task = ui.pptExport;
   if (task?.ppt === ppt) {
-    const message = task.native ? "正在按大纲排版，制作原生可编辑 PPTX" : task.editable ? "正在识别文字并制作可编辑 PPTX" : "正在打包原图 PPTX";
+    const message = task.mode === "native" ? "正在将大纲重新排版" : task.mode === "editable" ? "正在保留页图并提取可编辑文字" : "正在打包整页原图";
     return `<div class="ppt-export-status" data-ppt-export-active>
       <div class="ppt-export-status-line"><span class="job-spinner" aria-hidden="true"></span>
         <strong role="status">${message}</strong>${runningElapsed(task.started)}</div>
@@ -2072,16 +2562,24 @@ function pptExportStatus(ppt) {
   }
   const result = ui.pptExportResult;
   if (result?.ppt !== ppt) return "";
-  if (result.error) return `<p class="ppt-export-status" role="status">${esc(result.error)}</p>`;
-  return `<div class="ppt-export-status" role="status"><strong>下载已开始 · 耗时 ${result.seconds} 秒</strong>
-    ${result.slides ? `<p class="meta">共 ${result.slides} 页${result.continued ? `，长内容自动增加 ${result.continued} 页，正文已完整保留` : ""}。</p>` : ""}
-    ${result.imagePages ? `<p class="meta">第 ${esc(result.imagePages)} 页按原图导出。</p>` : ""}
-    ${result.reviewPages ? `<p class="meta">第 ${esc(result.reviewPages)} 页有文字保留在底图，可圈选补充。</p>` : ""}</div>`;
+  if (result.error) {
+    return `<div class="ppt-export-status is-error" role="status"><p>${esc(result.error)}</p>
+      ${result.textFailure ? `<div class="row">${button("圈选或校对本页文字", "ppt-export-review", result.reviewIndex, "secondary")}
+        ${result.allowMixed ? button("允许未识别页保留原图，导出混合版", "ppt-export-fallback", "", "secondary") : ""}
+        ${button("导出整页原图 PPTX", "ppt-export", "image", "ghost")}</div>` : ""}</div>`;
+  }
+  return `<div class="ppt-export-status" role="status"><strong>${esc(result.label)}已开始下载 · 耗时 ${result.seconds} 秒</strong>
+    ${result.slides ? `<p class="meta">共 ${result.slides} 页${result.partial ? `（已完成页面部分导出）` : ""}${result.continued ? `，长内容自动增加 ${result.continued} 页，正文已完整保留` : ""}。</p>` : ""}
+    ${result.editablePages != null ? `<p class="meta">${result.editablePages} 页含 PowerPoint 可编辑文本框。</p>` : ""}
+    ${result.imagePages ? `<p class="meta">大纲第 ${esc(result.imagePages)} 页仅保留原图。</p>` : ""}
+    ${result.reviewPages ? `<p class="meta">大纲第 ${esc(result.reviewPages)} 页仍有部分文字留在底图，可圈选补充。</p>` : ""}</div>`;
 }
 
-const pptLayouts = {cover: "封面", agenda: "目录", section: "章节", points: "要点", comparison: "对照", process: "流程", closing: "结尾"};
+const pptLayouts = {cover: "封面", agenda: "目录", section: "章节", architecture: "架构分层", mechanism: "原理机制",
+  comparison: "对比分析", timeline: "演进时间轴", data_chart: "数据图表", matrix: "矩阵象限", case_split: "案例拆解",
+  process: "流程路径", points: "核心观点", closing: "结尾"};
 
-function parsePptOutline(value, maxPages = 24) {
+function parsePptOutline(value, maxPages = 24, previous = []) {
   const pages = [];
   for (const line of value.replaceAll("\r", "").split("\n")) {
     const heading = /^#{1,3}\s+(.+?)\s*$/.exec(line);
@@ -2095,7 +2593,8 @@ function parsePptOutline(value, maxPages = 24) {
   if (!pages.length || pages.length > maxPages) throw new Error(`请提供 1 至 ${maxPages} 页大纲，用 # 页标题 分隔。`);
   pages.forEach(([title, detail], index) => {
     if (title.length > 120 || detail.trim().length > 2000) throw new Error(`第 ${index + 1} 页过长：标题最多 120 字，正文最多 2000 字，请拆页。`);
-    if (!detail.trim()) throw new Error(`请补充第 ${index + 1} 页正文。`);
+    if (!detail.trim() && !previous.some(row => row[0] === title && !row[1]?.trim()) &&
+        !(previous.length === pages.length && !previous[index][1]?.trim())) throw new Error(`请补充第 ${index + 1} 页正文。`);
     pages[index][1] = detail.trim();
   });
   return pages;
@@ -2112,15 +2611,20 @@ function openManualPptOutline() {
   dialog.innerHTML = `<form class="stack"><h2 id="ppt-manual-title">整理已有大纲</h2>
     <p class="meta">每页以「# 页标题」开始，下一行填写正文。支持 1 至 ${maxPages} 页。</p>
     <label class="field">逐页内容<textarea class="textarea" name="outline" rows="15" maxlength="52000" placeholder="# 项目阶段汇报&#10;面向部门负责人，确认本阶段结果与下一步安排。&#10;&#10;# 当前进展&#10;填写已确认的结果和依据。" required>${esc(ppt.outline.map(([title, detail]) => `# ${title}\n${detail}`).join("\n\n"))}</textarea></label>
-    ${ppt.outline.length ? '<p class="meta">应用后按新大纲安排页面。保留内容和页型相同的分镜。</p>' : ""}
+    ${ppt.outline.length ? '<p class="meta">已有页面会保留页型与图示规划。正文有改动的页图会标记为待重出。</p>' : ""}
     <p class="status-line" role="status"></p><div class="row"><button type="button" class="btn btn-secondary" data-close>取消</button><button class="btn btn-primary">应用大纲</button></div></form>`;
   dialog.querySelector("[data-close]").onclick = () => dialog.close();
   dialog.querySelector("form").onsubmit = event => {
     event.preventDefault();
     if (owner !== identity || state.ppt !== ppt) return dialog.close();
     try {
-      const outline = parsePptOutline(dialog.querySelector("textarea").value, maxPages);
-      applyAdjustedPptOutline(ppt, ppt.outline.length ? outline : initialPptOutline(outline));
+      const rows = parsePptOutline(dialog.querySelector("textarea").value, maxPages, ppt.outline);
+      if (ppt.outline.length) {
+        const {outline, origins} = mergeManualPptOutline(ppt.outline, rows);
+        applyAdjustedPptOutline(ppt, outline, origins);
+      } else {
+        applyAdjustedPptOutline(ppt, initialPptOutline(rows));
+      }
       delete ppt.refineProposal;
       ppt.refineTurns = [];
       ppt.refineDraft = "";
@@ -2135,52 +2639,193 @@ function openManualPptOutline() {
   dialog.showModal();
 }
 
-async function savePpt(editable, native = false) {
+function mergeManualPptOutline(previous, rows) {
+  const available = new Set(previous.map((_, index) => index));
+  const origins = Array(rows.length).fill(undefined);
+  for (const matches of [
+    (old, next) => old[0] === next[0] && old[1] === next[1],
+    (old, next) => old[0] === next[0],
+    (old, next) => next[1] && old[1] === next[1]
+  ]) {
+    rows.forEach((row, index) => {
+      if (origins[index] !== undefined) return;
+      const candidates = [...available].filter(old => matches(previous[old], row));
+      if (candidates.length !== 1) return;
+      origins[index] = candidates[0];
+      available.delete(candidates[0]);
+    });
+  }
+  if (rows.length === previous.length && origins.every((old, index) => old === undefined || old === index)) {
+    origins.forEach((old, index) => { if (old === undefined) origins[index] = index; });
+  }
+  const outline = rows.map(([title, detail], index) => {
+    const old = previous[origins[index]];
+    return old ? [title, detail, old[2] || (origins[index] === 0 ? "cover" : "points"), ...old.slice(3)] : [title, detail, "points"];
+  });
+  return {outline, origins};
+}
+
+async function savePpt(mode, options = {}) {
+  if (!["editable", "image", "native"].includes(mode)) return;
   if (!requireAccount()) return;
   const ppt = state.ppt;
-  if (ui.pptExport || (native ? ppt.stage < 1 : ppt.stage !== 3) || !pptPlanReady(ppt)) return;
+  if (ui.pptExport || ppt.stage < 1 || !pptPlanReady(ppt)) return;
+  const native = mode === "native", editable = mode === "editable";
   const plan = pptPlan(ppt);
-  const slides = native ? plan.map(({title, detail, layout, number}) => ({title, detail, layout, number})) : plan.map(({title}, index) => ({
-    title, assetId: ppt.pages[index], textboxes: editable ? ppt.textboxes[index] || [] : [],
-    preserveImage: editable && ppt.pageEdits?.[index]?.preserveImage === true
-  }));
-  if (!slides.length) return notify("请先确认大纲。");
-  if (!native && plan.some((_, index) => !visualExists(ppt.pages[index]))) return notify("请先补齐全部成稿图片。");
+  const completedSlides = plan.flatMap(({title}, index) => {
+    const assetId = pptDisplayedImage(ppt, index);
+    if (!assetId) return [];
+    return [{index, title, assetId, textboxes: editable ? pptTextboxesByImage(ppt, index)[assetId] || [] : [],
+      preserveImage: editable && ppt.pageEdits?.[index]?.preserveImage === true}];
+  });
+  const isPartial = !native && completedSlides.length < plan.length;
+  const slides = native ? plan.map(({title, detail, layout, number}) => ({
+    title: pptSlideText(ppt, title) || title, detail: pptSlideText(ppt, detail), layout, number
+  })) : completedSlides.map(({title, assetId, textboxes, preserveImage}) => ({title, assetId, textboxes, preserveImage}));
+  if (!slides.length) return notify(native ? "请先确认大纲。" : "暂无已完成出图的页面，请先生成至少一页后再导出。");
   if (editable && slides.every(slide => slide.preserveImage)) return notify("所有页面均设为保留原图。取消至少一页的设置，或直接导出原图。");
   const owner = identity;
-  const title = slides[0].title || "演示文稿";
-  const task = {ppt, editable, native, started: Math.floor(Date.now() / 1000)};
+  const title = (plan[0]?.title || slides[0].title || "演示文稿");
+  const fallbackToImage = editable && options.fallbackToImage === true;
+  const task = {ppt, mode, started: Math.floor(Date.now() / 1000)};
   ui.pptExport = task;
   ui.pptExportResult = null;
   render();
   try {
     const result = await fetch("/api/ppt/export", {method: "POST", headers: {"Content-Type": "application/json"},
-      body: JSON.stringify(native ? {format: "native", slides, template: workspacePptTemplates.nativeTemplate(ppt.style)} : {slides, editable, auto: editable})});
+      body: JSON.stringify(native ? {format: mode, slides, template: workspacePptTemplates.nativeTemplate(ppt.style)}
+        : {format: mode, slides, editable, auto: editable, fallbackToImage})});
     if (!result.ok) {
       const failure = await result.json().catch(() => ({}));
-      throw new Error(failure.error || "导出失败，请重试。");
+      let message = failure.error || "导出失败，请重试。";
+      const failedPosition = Number(/第\s*(\d+)\s*页/.exec(message)?.[1]) - 1;
+      const failedSlide = completedSlides[failedPosition];
+      if (!native && failedSlide) message = message.replace(/第\s*\d+\s*页/, `大纲第 ${failedSlide.index + 1} 页`);
+      const textFailure = editable && /识别|OCR|未找到可自动转换|可编辑文字|文字选区/i.test(message);
+      throw Object.assign(new Error(message), {textFailure, reviewIndex: failedSlide?.index});
+    }
+    if (owner !== identity || ui.pptExport !== task) return;
+    const positions = key => [...new Set((result.headers.get(key) || "").split(",").map(Number)
+      .filter(number => Number.isInteger(number) && number > 0 && number <= completedSlides.length))];
+    const imageOnly = editable ? positions("X-PPT-Image-Only-Pages") : [];
+    const review = editable ? positions("X-PPT-Review-Pages") : [];
+    const numbered = positions => positions.map(position => completedSlides[position - 1].index + 1).join("、");
+    let editablePages;
+    if (editable) {
+      if (result.headers.get("X-PPT-Image-Only-Pages") == null || Number(result.headers.get("X-PPT-Slide-Count")) !== slides.length) {
+        throw new Error("未收到完整的文字层导出结果。请重新打开工作台后再导出。");
+      }
+      editablePages = slides.length - imageOnly.length;
+      const unexpected = imageOnly.filter(position => !slides[position - 1].preserveImage);
+      if (!editablePages || (unexpected.length && !fallbackToImage)) {
+        const pages = unexpected.length ? unexpected : imageOnly;
+        await result.body?.cancel();
+        const message = !editablePages ? "所有已出图页均未生成可编辑文字，本次未下载。" :
+          `大纲第 ${numbered(pages)} 页未提取出可编辑文字，本次未下载。可校对文字，或允许这些页保留原图。`;
+        throw Object.assign(new Error(message), {textFailure: true, noEditablePages: !editablePages,
+          reviewIndex: completedSlides[pages[0] - 1].index});
+      }
     }
     const blob = await result.blob();
     if (owner !== identity || ui.pptExport !== task) return;
     const href = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = href;
-    link.download = title.replace(/[\\/:*?"<>|]/g, "_") + (native ? "-原生可编辑" : editable ? "-图片文字可编辑" : "-原图") + ".pptx";
+    const label = native ? "大纲重排版" : !editable ? "整页原图版" : imageOnly.length ? "文字与原图混合版" : "保留画面文字可编辑版";
+    link.download = title.replace(/[\\/:*?"<>|]/g, "_") + "-" + label + (isPartial ? `-已完成${slides.length}页` : "") + ".pptx";
     link.click();
-    ui.pptExportResult = {ppt, seconds: jobSeconds(task.started),
+    ui.pptExportResult = {ppt, label, editablePages, seconds: jobSeconds(task.started), partial: isPartial,
       slides: Number(result.headers.get("X-PPT-Slide-Count")) || slides.length,
       continued: Number(result.headers.get("X-PPT-Continued-Slides")) || 0,
-      imagePages: result.headers.get("X-PPT-Image-Only-Pages")?.replaceAll(",", "、"),
-      reviewPages: result.headers.get("X-PPT-Review-Pages")?.replaceAll(",", "、")};
+      imagePages: numbered(imageOnly), reviewPages: numbered(review)};
     setTimeout(() => URL.revokeObjectURL(href), 30000);
   } catch (error) {
-    if (owner === identity && ui.pptExport === task) ui.pptExportResult = {ppt, error: error.message};
+    if (owner === identity && ui.pptExport === task) ui.pptExportResult = {ppt, error: error.message,
+      textFailure: error.textFailure, allowMixed: error.textFailure && !fallbackToImage && !error.noEditablePages,
+      reviewIndex: error.reviewIndex ?? completedSlides.find(slide => !slide.preserveImage)?.index};
   } finally {
     if (owner === identity && ui.pptExport === task) {
       ui.pptExport = "";
       if (ui.route === "ppt") render();
     }
   }
+}
+
+function pptOutlineMutate(op, index, targetIndex = null) {
+  const ppt = state.ppt;
+  if (ppt.stage !== 1 || scopeInProgress("ppt") || pptProposalRows(ppt).length) return;
+  if (!Number.isInteger(index) || index < 0 || index >= ppt.outline.length) return;
+  const previous = pptPlan(ppt);
+  const origins = ppt.outline.map((_, i) => i);
+  const next = ppt.outline.map(row => [...row]);
+  if (op === "add-after") {
+    if (next.length >= 60) return notify("已达到 60 页上限。");
+    next.splice(index + 1, 0, ["新增页面", "", "points"]);
+    origins.splice(index + 1, 0, undefined);
+  } else if (op === "duplicate") {
+    if (next.length >= 60) return notify("已达到 60 页上限。");
+    const copy = writePptPlanning(next[index], next[index][4]);
+    copy[0] = (copy[0] + "（副本）").slice(0, 120);
+    if (copy[2] === "cover" || copy[2] === "closing") copy[2] = "points";
+    next.splice(index + 1, 0, copy);
+    origins.splice(index + 1, 0, undefined);
+  } else if (op === "delete") {
+    if (next.length <= 1) return notify("请至少保留一页。");
+    next.splice(index, 1);
+    origins.splice(index, 1);
+  } else if (op === "move-up" && index > 0) {
+    [next[index - 1], next[index]] = [next[index], next[index - 1]];
+    [origins[index - 1], origins[index]] = [origins[index], origins[index - 1]];
+  } else if (op === "move-down" && index < next.length - 1) {
+    [next[index], next[index + 1]] = [next[index + 1], next[index]];
+    [origins[index], origins[index + 1]] = [origins[index + 1], origins[index]];
+  } else if (op === "reorder" && Number.isInteger(targetIndex) && targetIndex >= 0 && targetIndex < next.length && targetIndex !== index) {
+    const [movedRow] = next.splice(index, 1);
+    const [movedOrigin] = origins.splice(index, 1);
+    next.splice(targetIndex, 0, movedRow);
+    origins.splice(targetIndex, 0, movedOrigin);
+  } else {
+    return;
+  }
+  ppt.outline = next;
+  const nextPlan = pptPlan(ppt);
+  const planOrigins = pptPlanOrigins(previous, nextPlan, origins);
+  if (typeof ui.pptOutlineCollapsed?.has === "function") {
+    const remapped = new Set();
+    origins.forEach((oldIdx, newIdx) => {
+      if (oldIdx !== undefined && ui.pptOutlineCollapsed.has(oldIdx)) remapped.add(newIdx);
+    });
+    ui.pptOutlineCollapsed = remapped;
+  }
+  reconcilePptPages(ppt, previous, planOrigins, {preserveImages: true});
+  delete ppt.refineProposal;
+  save();
+  render();
+}
+
+function syncPptSlideToOutline(title, detail, layout, meta) {
+  const ppt = state.ppt;
+  if (ppt.stage < 2 || scopeInProgress("ppt")) return;
+  const plan = pptPlan(ppt);
+  const current = plan[ppt.active];
+  if (!current) return;
+  const cleanTitle = String(title || "").trim().slice(0, 120);
+  const cleanDetail = String(detail || "").trim().slice(0, 2000);
+  if (!cleanTitle) return notify("页标题不能为空。");
+  const original = ppt.outline[current.source] || pptOutlineRow(current);
+  const row = writePptPlanning([cleanTitle, cleanDetail, layout || current.layout, original[3] || ""],
+    meta ?? current, (layout || current.layout) === "section" ? current.number : "");
+  if (!Number.isInteger(current.source)) {
+    saveStoryboardPage(ppt, ppt.active, row, false, true);
+  } else {
+    ppt.outline[current.source] = row;
+    const origins = pptPlanOrigins(plan, pptPlan(ppt), ppt.outline.map((_, index) => index));
+    reconcilePptPages(ppt, plan, origins, {preserveImages: true});
+    delete ppt.refineProposal;
+    save();
+    render();
+  }
+  notify(`第 ${ppt.active + 1} 页已同步到大纲，可按最新规划重出本页。`);
 }
 
 function assetDetails(file) {
