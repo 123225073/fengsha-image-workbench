@@ -60,6 +60,11 @@ WORKSPACE_FIELDS = {"image", "poster", "ppt", "assets", "projects", "uploads", "
 IMAGE_TYPES = {
     ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
     ".gif": "image/gif", ".webp": "image/webp",
+    ".svg": "image/svg+xml", ".bmp": "image/bmp",
+}
+MIME_TO_EXTENSION = {
+    "image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif",
+    "image/webp": ".webp", "image/svg+xml": ".svg", "image/bmp": ".bmp",
 }
 ATTACHMENT_TYPES = documents.ATTACHMENT_TYPES
 FRONTEND = {
@@ -478,13 +483,28 @@ def weather_json(url, deadline):
         raise TimeoutError("天气查询已超时。")
 
 
+def detect_image_mime(data):
+    if not data:
+        return None
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if data.startswith(b"RIFF") and len(data) >= 12 and data[8:12] == b"WEBP":
+        return "image/webp"
+    if data.startswith(b"BM") and len(data) >= 26:
+        return "image/bmp"
+    head = data[:2048].lstrip(b"\xef\xbb\xbf \t\r\n")
+    if head.startswith((b"<svg", b"<?xml")) and b"<svg" in head.lower():
+        return "image/svg+xml"
+    return None
+
+
 def image_signature(data, mime):
-    return {
-        "image/png": data.startswith(b"\x89PNG\r\n\x1a\n"),
-        "image/jpeg": data.startswith(b"\xff\xd8\xff"),
-        "image/gif": data.startswith((b"GIF87a", b"GIF89a")),
-        "image/webp": data.startswith(b"RIFF") and data[8:12] == b"WEBP",
-    }[mime]
+    detected = detect_image_mime(data)
+    return detected == mime
 
 
 class WorkspaceHandler(BaseHTTPRequestHandler):
@@ -1455,18 +1475,21 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
         if method == "POST" and path == "/api/poster/ideate":
             body = self.json_body(2 * 1024 * 1024)
             references = commercial.poster_reference_assets(db, user_id, body)
+            docs = commercial.poster_document_context(db, self.server.assets, user_id, body)
             visuals = (self.server.assets, references) if references else ()
             topic = commercial.text(body.get("topic", ""), "海报主题", 500, 0)
             style_name = commercial.text(body.get("styleName", ""), "视觉风格", 60, 0)
             format_name = commercial.text(body.get("formatName", ""), "海报用途", 60, 0)
-            if not topic and not references:
-                raise ApiError(400, "请先上传产品图或输入一点主题想法。")
+            if not topic and not references and not docs:
+                raise ApiError(400, "请先上传产品图/参考资料或输入一点主题想法。")
             fields = {
-                "用户主题或想法": topic or "请根据附带的产品图自动策划一张有商业吸引力的中文海报",
+                "用户主题或想法": topic or "请根据附带的产品图和参考资料自动策划一张有商业吸引力的中文海报",
                 "目标风格": style_name or "促销大促",
                 "投放用途": format_name or "小红书 / 社媒竖版海报",
                 "已附参考图": [label for label, _ in references],
             }
+            if docs:
+                fields["参考资料与规范文档"] = docs
             def parse_ideate(reply):
                 data = commercial._extract_json_payload(reply, (dict,))
                 if not isinstance(data, dict):
@@ -1490,11 +1513,16 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
         if method == "POST" and path == "/api/poster/plan-batch":
             body = self.json_body(4 * 1024 * 1024)
             references = commercial.poster_reference_assets(db, user_id, body)
+            docs = commercial.poster_document_context(db, self.server.assets, user_id, body)
             visuals = (self.server.assets, references) if references else ()
             brief = commercial.text(body.get("brief", ""), "推广需求", 3000, 0)
             instruction = commercial.text(body.get("instruction", ""), "调整指令", 1500, 0)
-            if not brief and not instruction and not references:
-                raise ApiError(400, "请先上传产品参考图或输入推广需求。")
+            if not brief and not instruction and not references and not docs:
+                raise ApiError(400, "请先上传产品参考图/参考资料或输入推广需求。")
+            badge_mode = body.get("badgeMode", "none")
+            if badge_mode not in ("none", "ai_fuse", "overlay"):
+                badge_mode = "none"
+            badge_zone = commercial.text(str(body.get("badgeZone", "")), "角标位置", 120, 0)
             strategy = body.get("strategy", "explore")
             if not isinstance(strategy, str) or strategy not in commercial.POSTER_BATCH_STRATEGIES:
                 strategy = "explore"
@@ -1540,6 +1568,15 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
                 "默认基准尺寸": f"{default_format}（{format_label}）",
                 "已上传参考素材列表": [{"序号": i, "标签": label, "文件名": asset["name"]} for i, (label, asset) in enumerate(references, 1)],
             }
+            if docs:
+                fields["参考资料与官方规范文档"] = docs
+            if badge_mode == "ai_fuse":
+                fields["二维码/品牌角标处理方式"] = "AI 智能融合重绘：请将附带的品牌角标/二维码素材自然融入每张海报的构图与配色体系中，保留其核心识别特征，并让周边搜索框文字、配色、光影与新海报视觉高度统一，不要生硬贴图。"
+            elif badge_mode == "overlay":
+                fields["二维码/品牌角标处理方式"] = (
+                    f"后期原图无损融合贴片（位置：{badge_zone or '右下角'}）：请不要在海报中自行绘制假二维码或假小程序码；"
+                    f"而是将该位置附近的背景色彩与光影自然过渡为干净、层次柔和、对比度友好的承托区（避开人物面部与核心大标题），使后期叠加的真实二维码挂件与整体画面自然融合，绝不留生硬大白框。"
+                )
             if instruction:
                 fields["用户追问/调整指令"] = instruction
             if existing_summary:
@@ -2198,22 +2235,42 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
         if not name or len(name) > 180 or any(ord(char) < 32 for char in name):
             raise ApiError(400, "文件名称无效。")
         if extension not in IMAGE_TYPES and extension not in ATTACHMENT_TYPES:
-            raise ApiError(415, "请选择常见图片或 PDF、Office、TXT 文件。")
+            raise ApiError(415, "请选择常见图片（PNG/JPG/WebP/GIF/SVG）或 PDF、Office、TXT 文件。")
         data = self.read_body(MAX_RENDER if rendered else MAX_FILE)
         mime = IMAGE_TYPES.get(extension, "application/octet-stream")
-        if not data or (mime.startswith("image/") and not image_signature(data, mime)):
-            raise ApiError(400, "图片格式与文件内容不一致。")
+        if not data:
+            raise ApiError(400, "上传的文件内容为空。")
         if mime.startswith("image/"):
-            try:
-                with Image.open(BytesIO(data)) as image:
-                    if image.width * image.height > documents.MAX_IMAGE_PIXELS:
-                        raise ApiError(400, "图片超过 3600 万像素，请缩小后上传。")
-                    image.verify()
-                # JPEG verify() only checks the header; decoding catches truncated data.
-                with Image.open(BytesIO(data)) as image:
-                    image.load()
-            except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as error:
-                raise ApiError(400, "图片内容损坏或无法读取，请重新导出后上传。") from error
+            detected_mime = detect_image_mime(data)
+            if not detected_mime:
+                raise ApiError(400, "图片格式无法识别，请确认文件未损坏。")
+            mime = detected_mime
+            if mime == "image/svg+xml":
+                try:
+                    svg_text = data.decode("utf-8")
+                except UnicodeDecodeError as error:
+                    raise ApiError(400, "SVG 文件编码无效，请使用 UTF-8 格式。") from error
+                if "<script" in svg_text.lower():
+                    raise ApiError(400, "SVG 文件包含不允许的脚本内容。")
+            else:
+                try:
+                    with Image.open(BytesIO(data)) as image:
+                        if image.width * image.height > documents.MAX_IMAGE_PIXELS:
+                            raise ApiError(400, "图片超过 3600 万像素，请缩小后上传。")
+                        image.verify()
+                    # JPEG verify() only checks the header; decoding catches truncated data.
+                    with Image.open(BytesIO(data)) as image:
+                        image.load()
+                        if mime == "image/bmp":
+                            converted = BytesIO()
+                            image.convert("RGBA").save(converted, format="PNG")
+                            data = converted.getvalue()
+                            mime = "image/png"
+                except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as error:
+                    raise ApiError(400, "图片内容损坏或无法读取，请重新导出后上传。") from error
+            real_ext = MIME_TO_EXTENSION.get(mime, extension)
+            if real_ext != extension and "." in name:
+                name = name.rsplit(".", 1)[0] + real_ext
         if rendered:
             width = int.from_bytes(data[16:20], "big")
             height = int.from_bytes(data[20:24], "big")

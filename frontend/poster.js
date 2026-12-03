@@ -20,8 +20,22 @@ const posterReferenceSlots = [
   ...Array.from({length: 10}, (_, index) => `poster-reference${index + 2}`)
 ];
 const posterReferenceTargets = ["poster-product", ...posterReferenceSlots];
+const posterDocSlots = Array.from({length: 6}, (_, index) => `poster-doc${index + 1}`);
 const POSTER_MAX_REFERENCES = posterReferenceTargets.length;
+const POSTER_MAX_DOCS = posterDocSlots.length;
 const POSTER_JOBS_PER_REQUEST = 12;
+const posterBadgePresets = [
+  {id: "br", label: "右下角", x: 0.76, y: 0.89},
+  {id: "bl", label: "左下角", x: 0.24, y: 0.89},
+  {id: "bc", label: "底部居中", x: 0.50, y: 0.90},
+  {id: "tr", label: "右上角", x: 0.76, y: 0.11}
+];
+const posterBadgeStyles = [
+  {id: "blend", label: "智能光影融合"},
+  {id: "clean", label: "原图无框直贴"},
+  {id: "light", label: "浅色圆角卡片"},
+  {id: "dark", label: "深色磨砂卡片"}
+];
 const posterBatchStrategies = [
   {id: "explore", name: "AI 智能多维探索", desc: "自动拆解不同营销视角、构图与画风，适合发散比稿"},
   {id: "styles", name: "同文案 · 多风格", desc: "核心文案一致，一次性对比多种商业视觉风格"},
@@ -334,7 +348,12 @@ function posterPreviewSource() {
 function posterRenderOptions(format, visual) {
   const poster = state.poster;
   const job = posterResultJob(visual.id);
-  const options = {width: format.width, height: format.height, photo: uploadDescriptor(visual), fitted: true};
+  const badge = typeof posterBadgeState === "function" ? posterBadgeState(poster) : null;
+  const badgeFile = ui.file["poster-badge"];
+  const badgeOverlay = badge?.mode === "overlay" && badgeFile?.url
+    ? {url: badgeFile.url, x: badge.x, y: badge.y, scale: badge.scale, style: badge.style}
+    : null;
+  const options = {width: format.width, height: format.height, photo: uploadDescriptor(visual), fitted: true, badgeOverlay};
   if (visual.posterPromptOnly || job?.context?.posterPromptOnly) {
     return {...options, promptOnly: true};
   }
@@ -819,8 +838,9 @@ function posterQuickCreatorForm(poster, count, primaryFormat, textMode, styleCar
 
   return `<div class="stack poster-form-sections">
     <section class="poster-step-card">
-      <div class="poster-step-title"><span class="poster-step-num">1</span><h3>产品与参考素材 <small class="meta">支持多图，AI 自动识图</small></h3></div>
+      <div class="poster-step-title"><span class="poster-step-num">1</span><h3>产品与参考素材 <small class="meta">支持图片 / SVG / GIF / PDF 资料</small></h3></div>
       ${posterRefPool(true)}
+      ${posterBadgeSection(poster)}
     </section>
 
     <section class="poster-step-card">
@@ -1026,9 +1046,10 @@ async function ideatePosterCopy() {
   const model = modelFor("chat", "text", poster.languageModel).selected;
   if (!model) return notify("请先在后台设置上架语言模型。");
   const imageIds = posterReferences();
+  const docIds = typeof posterDocIds === "function" ? posterDocIds() : [];
   const topic = [poster.title, poster.subtitle, poster.prompt].filter(Boolean).join(" ").trim();
-  if (!imageIds.length && !topic) {
-    return notify("请先上传产品主图，或在主标题/画面框里写几个关键词（如：电饭煲促销）。");
+  if (!imageIds.length && !docIds.length && !topic) {
+    return notify("请先上传产品图/参考资料，或在主标题/画面框里写几个关键词（如：电饭煲促销）。");
   }
   const styleCard = posterStyleCard(poster);
   const format = posterFormatById(posterPrimaryFormatId(poster));
@@ -1044,6 +1065,7 @@ async function ideatePosterCopy() {
       styleName: styleCard.name,
       formatName: posterFormatLabel(format),
       assetIds: imageIds,
+      docIds,
       productId: ui.file["poster-product"]?.id || null
     });
     if (owner !== identity || poster !== state.poster) return;
@@ -1601,15 +1623,113 @@ function setPosterPrimarySlot(slot) {
   notify(`已将「${nextPrimary.name}」设为第 1 主图。`);
 }
 
+function posterDocEntries() {
+  return posterDocSlots
+    .filter(slot => ui.file[slot]?.id)
+    .map((slot, index) => ({slot, index: index + 1, file: ui.file[slot]}));
+}
+
+function posterDocIds() {
+  return [...new Set(posterDocEntries().map(item => item.file.id).filter(Boolean))];
+}
+
+function posterBadgeState(poster = state.poster) {
+  if (!poster.badge || typeof poster.badge !== "object") {
+    poster.badge = {mode: "overlay", x: 0.76, y: 0.89, scale: 0.34, style: "blend"};
+  }
+  const b = poster.badge;
+  if (!["overlay", "ai_fuse"].includes(b.mode)) b.mode = "overlay";
+  if (!Number.isFinite(Number(b.x))) b.x = 0.76;
+  if (!Number.isFinite(Number(b.y))) b.y = 0.89;
+  if (!Number.isFinite(Number(b.scale))) b.scale = 0.34;
+  if (!posterBadgeStyles.some(s => s.id === b.style)) b.style = "blend";
+  return b;
+}
+
+function posterBadgeZoneDesc(badge) {
+  const x = Math.round((badge.x ?? 0.76) * 100);
+  const y = Math.round((badge.y ?? 0.89) * 100);
+  const w = Math.round((badge.scale ?? 0.34) * 100);
+  const horiz = x < 35 ? "左侧" : x > 65 ? "右侧" : "水平居中";
+  const vert = y < 35 ? "上部" : y > 65 ? "底部" : "中部";
+  return `${vert}${horiz}（中心约 X:${x}% Y:${y}%，宽度约 ${w}%）`;
+}
+
+function posterBadgeSection(poster = state.poster) {
+  const badge = posterBadgeState(poster);
+  const file = ui.file["poster-badge"];
+  const isOverlay = badge.mode === "overlay";
+  const xPct = Math.round(badge.x * 100);
+  const yPct = Math.round(badge.y * 100);
+  const wPct = Math.round(badge.scale * 100);
+  const sampleResults = posterResults().filter(item => item.asset);
+  const bgUrl = sampleResults[0]?.asset?.url || "";
+
+  return `<div class="poster-badge-card">
+    <div class="poster-badge-head">
+      <strong>二维码 / 品牌角标 <small class="meta">选填 · 全套绑定</small></strong>
+      <div class="row">
+        ${file ? `<button type="button" class="btn btn-ghost poster-ref-clear" data-action="detach-file" data-value="poster-badge">移除</button>` : ""}
+        ${button(file ? "更换" : "+ 上传角标", "file", "poster-badge", "secondary", `aria-label="上传二维码或品牌角标图片"`)}
+      </div>
+    </div>
+    ${file ? `
+      <div class="poster-badge-mode-switch" role="radiogroup" aria-label="角标处理方式">
+        <button type="button" class="poster-badge-mode-btn${!isOverlay ? " is-active" : ""}" data-action="poster-badge-mode" data-value="ai_fuse" aria-pressed="${!isOverlay}">
+          <b>✨ AI 智能融合重绘</b>
+          <small>AI 自动融合配色、字体与风格</small>
+        </button>
+        <button type="button" class="poster-badge-mode-btn${isOverlay ? " is-active" : ""}" data-action="poster-badge-mode" data-value="overlay" aria-pressed="${isOverlay}">
+          <b>📌 原图精准贴片</b>
+          <small>100% 保证扫码 · 自由拖放融合</small>
+        </button>
+      </div>
+      ${isOverlay ? `
+        <div class="poster-badge-overlay-config">
+          <div class="poster-badge-presets">
+            <span class="meta">快捷定位</span>
+            ${posterBadgePresets.map(p => `<button type="button" class="poster-badge-preset-btn" data-action="poster-badge-preset" data-value="${p.id}">${p.label}</button>`).join("")}
+          </div>
+          <div class="poster-badge-placer-wrap">
+            <div class="poster-badge-placer" data-badge-placer style="${bgUrl ? `background-image:url('${esc(bgUrl)}')` : ""}">
+              <div class="poster-badge-draggable" data-badge-drag style="left:${xPct}%;top:${yPct}%;width:${wPct}%">
+                <img src="${esc(file.url)}" alt="" draggable="false">
+                <span class="poster-badge-resize" data-badge-resize title="拖动调整大小"></span>
+              </div>
+            </div>
+            <div class="poster-badge-readout">
+              <span>拖动角标定位 · 拖右下角改大小</span>
+              <b data-badge-coords>X ${xPct}% · Y ${yPct}% · 宽 ${wPct}%</b>
+            </div>
+          </div>
+          <div class="poster-badge-styles">
+            <span class="meta">融合样式</span>
+            <div class="row poster-badge-style-pills">
+              ${posterBadgeStyles.map(s => `<button type="button" class="poster-badge-preset-btn${badge.style === s.id ? " is-active" : ""}" data-action="poster-badge-style" data-value="${s.id}">${s.label}</button>`).join("")}
+            </div>
+          </div>
+        </div>
+      ` : `
+        <div class="poster-badge-ai-preview">
+          <img src="${esc(file.url)}" alt="">
+          <p class="meta">已启用 <b>AI 智能融合重绘</b>：策划与生图时会自动带入此角标，让文字、底色与光影自然融入每张新海报（无需手动指定贴片坐标）。</p>
+        </div>
+      `}
+    ` : `<p class="meta poster-ref-hint">上传小程序码、二维码或品牌角标后，可选<b>「AI 智能融合重绘」</b>或<b>「原图精准贴片（100% 可扫码 + 自由拖动定位）」</b>。</p>`}
+  </div>`;
+}
+
 function posterRefPool(compact = false) {
   const entries = posterRefEntries();
-  const full = entries.length >= POSTER_MAX_REFERENCES;
-  return `<div class="upload-zone poster-ref-pool${compact ? " is-compact" : ""}" tabindex="0" aria-label="产品与参考素材池，支持多图上传、粘贴或从右侧拖入" data-drop-target="poster-refs">
+  const docs = posterDocEntries();
+  const full = entries.length >= POSTER_MAX_REFERENCES && docs.length >= POSTER_MAX_DOCS;
+  const totalCount = entries.length + docs.length;
+  return `<div class="upload-zone poster-ref-pool${compact ? " is-compact" : ""}" tabindex="0" aria-label="产品与参考素材池，支持多图、SVG、GIF、PDF、Word 等资料上传、粘贴或从右侧拖入" data-drop-target="poster-refs">
     <div class="upload-head">
-      <strong>参考素材池 <small class="meta">${entries.length}/${POSTER_MAX_REFERENCES}</small></strong>
+      <strong>素材与参考资料 <small class="meta">图 ${entries.length}/${POSTER_MAX_REFERENCES}${docs.length ? ` · 文档 ${docs.length}/${POSTER_MAX_DOCS}` : ""}</small></strong>
       <div class="row">
-        ${entries.length ? `<button type="button" class="btn btn-ghost poster-ref-clear" data-action="poster-clear-refs" title="清空所有参考图">清空</button>` : ""}
-        ${button("+ 添加素材", "file", "poster-refs", "secondary", `aria-label="添加多张产品或参考素材" ${full ? "disabled" : ""}`)}
+        ${totalCount ? `<button type="button" class="btn btn-ghost poster-ref-clear" data-action="poster-clear-refs" title="清空所有参考图与文档">清空</button>` : ""}
+        ${button("+ 添加素材/PDF", "file", "poster-refs", "secondary", `aria-label="添加图片、SVG、GIF 或 PDF/Word 参考资料" ${full ? "disabled" : ""}`)}
       </div>
     </div>
     ${entries.length ? `<div class="poster-ref-grid">${entries.map(item => `
@@ -1623,8 +1743,14 @@ function posterRefPool(compact = false) {
           <span class="poster-ref-name" title="${esc(item.file.name)}">${esc(item.file.name)}</span>
           ${!item.isPrimary ? `<button type="button" class="poster-ref-star" data-action="poster-set-primary" data-value="${item.slot}" title="设为第 1 主图">设主图</button>` : ""}
         </div>
-      </div>`).join("")}</div>` :
-      `<p class="meta poster-ref-hint">批量上传、Ctrl+V 粘贴，或直接把<b>右侧生成的海报拖到这里</b>；AI 会自动识别所有素材。</p>`}
+      </div>`).join("")}</div>` : ""}
+    ${docs.length ? `<div class="poster-doc-list">${docs.map(doc => `
+      <div class="poster-doc-chip">
+        <span class="poster-doc-icon" aria-hidden="true">📄</span>
+        <span class="poster-doc-name" title="${esc(doc.file.name)}">${esc(doc.file.name)}</span>
+        <button type="button" class="poster-doc-del" data-action="detach-file" data-value="${doc.slot}" title="移除 ${esc(doc.file.name)}" aria-label="移除 ${esc(doc.file.name)}">×</button>
+      </div>`).join("")}</div>` : ""}
+    ${!totalCount ? `<p class="meta poster-ref-hint">支持批量上传 <b>PNG / JPG / WebP / GIF / SVG</b> 及 <b>PDF / Word / PPT / TXT</b> 官方规范资料，也可 <b>Ctrl+V 粘贴</b>或把<b>右侧海报拖入</b>。</p>` : ""}
   </div>`;
 }
 
@@ -1671,8 +1797,9 @@ function posterBatchPlannerPanel(poster, batch, refCount, busy) {
   const hasCards = batch.cards.length > 0;
   return `<div class="stack poster-form-sections poster-batch-panel">
     <section class="poster-step-card">
-      <div class="poster-step-title"><span class="poster-step-num">1</span><h3>批量产品素材 <small class="meta">支持多图，AI 自动选图搭配</small></h3></div>
+      <div class="poster-step-title"><span class="poster-step-num">1</span><h3>批量产品素材与资料 <small class="meta">图片 / SVG / GIF / PDF</small></h3></div>
       ${posterRefPool(true)}
+      ${posterBadgeSection(poster)}
     </section>
 
     <section class="poster-step-card">
@@ -1933,6 +2060,15 @@ function posterBatchCardPrompt(card, format, imageIds) {
   if (copyLines.length) {
     parts.push(`【海报必现文字与专业排版】\n${copyLines.join("\n")}`);
   }
+  const badgeFile = ui.file["poster-badge"];
+  const badge = posterBadgeState();
+  if (badgeFile?.id) {
+    if (badge.mode === "ai_fuse") {
+      parts.push("【品牌角标 / 二维码融合要求】已附带二维码/品牌角标素材，请将其自然融入海报构图与配色体系中：保留核心二维码/标志识别特征，同时调整周边卡片底色、文字风格与光影氛围，使其与新海报高度协调统一。");
+    } else if (badge.mode === "overlay") {
+      parts.push(`【贴片区域光影协调】后续会在海报${posterBadgeZoneDesc(badge)}无损叠加真实可扫码角标。请不要自己绘制假二维码，而是让该区域附近的背景色彩、光影与留白层次自然柔和过渡（避开人物面部与核心大标题），使贴片叠上去后自然融合，绝不留生硬大白框。`);
+    }
+  }
   return posterFullImagePrompt(format, imageIds, parts.filter(Boolean).join("\n"), {isBatch: true});
 }
 
@@ -1940,6 +2076,11 @@ function posterBatchCardImageIds(card, model = null) {
   const refs = posterRefEntries();
   const indexes = Array.isArray(card.imageIndexes) ? card.imageIndexes : [];
   let ids = indexes.map(i => refs[i - 1]?.file?.id).filter(Boolean);
+  const badgeFile = ui.file["poster-badge"];
+  const badge = posterBadgeState();
+  if (badgeFile?.id && badge.mode === "ai_fuse" && !ids.includes(badgeFile.id)) {
+    ids.push(badgeFile.id);
+  }
   ids = [...new Set(ids)];
   if (model?.maxReferences && ids.length > model.maxReferences) {
     ids = ids.slice(0, model.maxReferences);
@@ -1953,11 +2094,17 @@ async function posterBatchPlan(mode = "plan", targetCardId = null) {
   const poster = state.poster;
   const batch = posterBatchState(poster);
   const refs = posterRefEntries();
-  const assetIds = refs.map(r => r.file.id);
+  const badgeFile = ui.file["poster-badge"];
+  const badge = posterBadgeState(poster);
+  const assetIds = [...refs.map(r => r.file.id)];
+  if (badgeFile?.id && badge.mode === "ai_fuse" && !assetIds.includes(badgeFile.id) && assetIds.length < POSTER_MAX_REFERENCES) {
+    assetIds.push(badgeFile.id);
+  }
+  const docIds = posterDocIds();
   const brief = (batch.brief || "").trim();
   const instruction = (batch.followUp || "").trim();
-  if (!brief && !assetIds.length && !instruction) {
-    return notify("请先在左侧上传产品参考图，或输入你的推广需求。");
+  if (!brief && !assetIds.length && !docIds.length && !instruction) {
+    return notify("请先在左侧上传产品参考图/参考资料，或输入你的推广需求。");
   }
   const chatModel = modelFor("chat", assetIds.length ? "vision" : "text", poster.languageModel).selected
     || modelFor("chat", "text", poster.languageModel).selected;
@@ -2042,6 +2189,10 @@ async function posterBatchPlan(mode = "plan", targetCardId = null) {
           defaultFormat: format.id,
           formatLabel: `${posterFormatLabel(format)}（${format.ratio}）`,
           assetIds,
+          docIds,
+          badgeMode: badgeFile?.id ? badge.mode : "none",
+          badgeAssetId: badgeFile?.id && badge.mode === "ai_fuse" ? badgeFile.id : "",
+          badgeZone: badgeFile?.id && badge.mode === "overlay" ? posterBadgeZoneDesc(badge) : "",
           productId: ui.file["poster-product"]?.id || null,
           existingCards: slice.map(c => ({
             angle: c.angle, title: c.title, subtitle: c.subtitle,
@@ -2134,6 +2285,10 @@ async function posterBatchPlan(mode = "plan", targetCardId = null) {
         defaultFormat: format.id,
         formatLabel: `${posterFormatLabel(format)}（${format.ratio}）`,
         assetIds,
+        docIds,
+        badgeMode: badgeFile?.id ? badge.mode : "none",
+        badgeAssetId: badgeFile?.id && badge.mode === "ai_fuse" ? badgeFile.id : "",
+        badgeZone: badgeFile?.id && badge.mode === "overlay" ? posterBadgeZoneDesc(badge) : "",
         productId: ui.file["poster-product"]?.id || null,
         existingCards: existingForPrompt()
       };

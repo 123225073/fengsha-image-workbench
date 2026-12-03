@@ -1258,8 +1258,47 @@ def poster_reference_assets(db, owner, body):
     product = body.get("productId")
     if product is not None and product not in identifiers:
         raise CommercialError(400, "产品主图应包含在参考素材中。")
-    return [(f"图{index}（{'产品主图' if item == product else '产品/参考素材' if 'productId' in body else '用途待确认'}）",
-             owned_asset(db, owner, item, image_only=True)) for index, item in enumerate(identifiers, 1)]
+    notes = body.get("refNotes") if isinstance(body.get("refNotes"), dict) else {}
+    badge_id = body.get("badgeAssetId") if isinstance(body.get("badgeAssetId"), str) else ""
+    result = []
+    for index, item in enumerate(identifiers, 1):
+        role_note = text(str(notes.get(item, "")), "素材备注", 30, 0) if notes.get(item) else ""
+        if item == badge_id:
+            role = "品牌角标/二维码素材（需自然融合）"
+        elif role_note:
+            role = role_note
+        elif item == product:
+            role = "产品主图"
+        else:
+            role = "产品/参考素材" if "productId" in body else "用途待确认"
+        result.append((f"图{index}（{role}）", owned_asset(db, owner, item, image_only=True)))
+    return result
+
+
+def poster_document_context(db, assets_dir, owner, body):
+    doc_ids = body.get("docIds", [])
+    if not doc_ids:
+        return []
+    if (not isinstance(doc_ids, list) or len(doc_ids) > 6
+            or any(not isinstance(item, str) for item in doc_ids) or len(set(doc_ids)) != len(doc_ids)):
+        raise CommercialError(400, "海报参考文档最多支持 6 份，且不能重复。")
+    extracted = []
+    budget = 6000
+    for identifier in doc_ids:
+        asset = owned_asset(db, owner, identifier, image_only=False)
+        file_path = assets_dir / asset["path"]
+        if not file_path.is_file():
+            continue
+        try:
+            sources = ppt_documents.extract_document(asset["name"], file_path.read_bytes())
+        except ppt_documents.DocumentError as error:
+            raise CommercialError(400, str(error)) from error
+        merged = "\n".join(item.get("text", "") for item in sources if item.get("text")).strip()
+        if not merged:
+            merged = f"（文档「{asset['name']}」主要为视觉示例页面，共 {len(sources)} 节）"
+        excerpt = merged[:max(400, budget // max(1, len(doc_ids)))]
+        extracted.append({"文件名": asset["name"], "内容摘要": excerpt})
+    return extracted
 
 
 def poster_batch_plan_result(reply, *, count, asset_count, default_format="feed"):

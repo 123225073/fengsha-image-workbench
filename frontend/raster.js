@@ -121,9 +121,87 @@
     context.drawImage(image, alignRight ? x - width : x, bottom - height, width, height);
   }
 
-  async function poster({ width, height, photo, layout = "bottom", fitted = false, promptOnly = false, title, subtitle, date, logo, qr }) {
-    const [background, logoImage, qrImage] = await Promise.all([
-      loadImage(photo?.url), loadImage(logo), loadImage(qr)
+  function drawRoundedRect(context, x, y, w, h, r) {
+    const radius = Math.min(r, w / 2, h / 2);
+    context.beginPath();
+    context.moveTo(x + radius, y);
+    context.arcTo(x + w, y, x + w, y + h, radius);
+    context.arcTo(x + w, y + h, x, y + h, radius);
+    context.arcTo(x, y + h, x, y, radius);
+    context.arcTo(x, y, x + w, y, radius);
+    context.closePath();
+  }
+
+  function sampleZoneLuminance(context, x, y, w, h) {
+    try {
+      const sx = Math.max(0, Math.min(context.canvas.width - 1, Math.round(x)));
+      const sy = Math.max(0, Math.min(context.canvas.height - 1, Math.round(y)));
+      const sw = Math.max(1, Math.min(context.canvas.width - sx, Math.round(w)));
+      const sh = Math.max(1, Math.min(context.canvas.height - sy, Math.round(h)));
+      const data = context.getImageData(sx, sy, sw, sh).data;
+      let sum = 0, count = 0;
+      const step = Math.max(4, Math.floor(data.length / 400)) * 4;
+      for (let i = 0; i < data.length; i += step) {
+        sum += 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+        count++;
+      }
+      return count ? sum / count : 40;
+    } catch {
+      return 40;
+    }
+  }
+
+  function drawBadgeOverlay(context, width, height, badgeImage, overlay) {
+    if (!badgeImage || !badgeImage.naturalWidth || !badgeImage.naturalHeight) return;
+    const scale = Math.max(0.08, Math.min(0.85, Number(overlay.scale) || 0.34));
+    const drawW = Math.round(width * scale);
+    const drawH = Math.round(drawW * (badgeImage.naturalHeight / badgeImage.naturalWidth));
+    const cx = Math.max(0, Math.min(1, Number(overlay.x) ?? 0.78)) * width;
+    const cy = Math.max(0, Math.min(1, Number(overlay.y) ?? 0.88)) * height;
+    const x = Math.max(6, Math.min(width - drawW - 6, Math.round(cx - drawW / 2)));
+    const y = Math.max(6, Math.min(height - drawH - 6, Math.round(cy - drawH / 2)));
+    const style = overlay.style || "blend";
+    const radius = Math.round(Math.min(drawW, drawH) * 0.12);
+    const pad = style === "clean" ? 0 : Math.max(6, Math.round(Math.min(drawW, drawH) * 0.08));
+
+    context.save();
+    if (style !== "clean") {
+      const lum = sampleZoneLuminance(context, x, y, drawW, drawH);
+      const isDarkBg = lum < 135;
+      context.shadowColor = isDarkBg ? "rgba(0, 0, 0, 0.42)" : "rgba(15, 23, 20, 0.22)";
+      context.shadowBlur = Math.round(Math.min(width, height) * 0.025);
+      context.shadowOffsetY = Math.round(Math.min(width, height) * 0.008);
+      drawRoundedRect(context, x - pad, y - pad, drawW + pad * 2, drawH + pad * 2, radius + Math.round(pad * 0.5));
+      if (style === "light") {
+        context.fillStyle = "rgba(255, 255, 255, 0.94)";
+      } else if (style === "dark") {
+        context.fillStyle = "rgba(18, 24, 22, 0.84)";
+      } else {
+        context.fillStyle = isDarkBg ? "rgba(255, 255, 255, 0.14)" : "rgba(255, 255, 255, 0.72)";
+      }
+      context.fill();
+      context.shadowColor = "transparent";
+      context.lineWidth = Math.max(1, Math.round(width * 0.0018));
+      context.strokeStyle = style === "dark" || (style === "blend" && isDarkBg)
+        ? "rgba(255, 255, 255, 0.26)"
+        : "rgba(18, 24, 22, 0.12)";
+      context.stroke();
+    } else {
+      context.shadowColor = "rgba(0, 0, 0, 0.28)";
+      context.shadowBlur = Math.round(Math.min(width, height) * 0.018);
+      context.shadowOffsetY = Math.round(Math.min(width, height) * 0.005);
+    }
+
+    drawRoundedRect(context, x, y, drawW, drawH, radius);
+    context.clip();
+    context.imageSmoothingQuality = "high";
+    context.drawImage(badgeImage, x, y, drawW, drawH);
+    context.restore();
+  }
+
+  async function poster({ width, height, photo, layout = "bottom", fitted = false, promptOnly = false, title, subtitle, date, logo, qr, badgeOverlay }) {
+    const [background, logoImage, qrImage, badgeImage] = await Promise.all([
+      loadImage(photo?.url), loadImage(logo), loadImage(qr), loadImage(badgeOverlay?.url)
     ]);
     const context = makeCanvas(width, height);
     context.fillStyle = "#243128";
@@ -141,7 +219,10 @@
         context.drawImage(background, x, (height - drawnHeight) / 2, drawnWidth, drawnHeight);
       } else drawCover(context, background, photo.crop, width, height);
     }
-    if (promptOnly) return png(context);
+    if (promptOnly) {
+      if (badgeImage && badgeOverlay) drawBadgeOverlay(context, width, height, badgeImage, badgeOverlay);
+      return png(context);
+    }
 
     const left = layout === "left";
     const top = layout === "top";
@@ -180,6 +261,7 @@
     }
     if (logoImage) drawMark(context, logoImage, margin, height - margin, unit * .25, markHeight);
     if (qrImage) drawMark(context, qrImage, width - margin, height - margin, markHeight, markHeight, true);
+    if (badgeImage && badgeOverlay) drawBadgeOverlay(context, width, height, badgeImage, badgeOverlay);
     return png(context);
   }
 

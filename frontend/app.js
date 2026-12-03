@@ -59,7 +59,7 @@ const homeReferenceSlots = Array.from({length: 9}, (_, index) => index ? "home" 
 const studioAssetDragType = "application/x-fengsha-image-asset";
 const pptSlots = Array.from({length: 24}, (_, index) => index ? "ppt" + (index + 1) : "ppt");
 const documentExtensions = ["pdf", "docx", "xlsx", "pptx", "txt", "md", "csv", "tsv", "json", "xml", "html", "log", "rst"];
-const imageExtensions = { "image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp", "image/gif": ".gif" };
+const imageExtensions = { "image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp", "image/gif": ".gif", "image/svg+xml": ".svg", "image/bmp": ".bmp" };
 const mediaItems = new Map();
 const rasterCache = new Map();
 const pending = new Map();
@@ -3190,7 +3190,9 @@ const actions = {
     ui.fileTarget = value;
     fileInput.value = "";
     fileInput.multiple = !single && ["home", "reference", "generation-reference", "poster-reference", "poster-refs", "library", "ppt"].includes(value);
-    fileInput.accept = ["ppt", "library"].includes(value) ? documentExtensions.map(extension => "." + extension).concat(".png", ".jpg", ".jpeg", ".webp", ".gif").join(",") : "image/png,image/jpeg,image/webp,image/gif";
+    fileInput.accept = ["ppt", "library", "poster-refs"].includes(value)
+      ? documentExtensions.map(extension => "." + extension).concat(".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".bmp").join(",")
+      : "image/png,image/jpeg,image/webp,image/gif,image/svg+xml,image/bmp";
     fileInput.click();
   },
   "detach-file": value => {
@@ -3351,10 +3353,34 @@ const actions = {
   },
   "poster-set-primary": value => setPosterPrimarySlot(value),
   "poster-clear-refs": () => {
-    for (const slot of posterReferenceTargets) clearPosterSlot(slot);
+    for (const slot of [...posterReferenceTargets, ...posterDocSlots]) clearPosterSlot(slot);
     save();
     render();
-    notify("已清空参考素材池。");
+    notify("已清空参考素材与文档。");
+  },
+  "poster-badge-mode": value => {
+    if (!["overlay", "ai_fuse"].includes(value)) return;
+    posterBadgeState().mode = value;
+    save();
+    render();
+    updatePosterPreview();
+  },
+  "poster-badge-preset": value => {
+    const preset = posterBadgePresets.find(p => p.id === value);
+    if (!preset) return;
+    const badge = posterBadgeState();
+    badge.x = preset.x;
+    badge.y = preset.y;
+    save();
+    render();
+    updatePosterPreview();
+  },
+  "poster-badge-style": value => {
+    if (!posterBadgeStyles.some(s => s.id === value)) return;
+    posterBadgeState().style = value;
+    save();
+    render();
+    updatePosterPreview();
   },
   "poster-batch-strategy": value => {
     const batch = posterBatchState();
@@ -4400,15 +4426,15 @@ async function storeFile(file, owner, rendered = false, kind = "upload", parentI
 }
 function normalizeFile(file, target, pasted) {
   const extension = file.name.split(".").at(-1).toLowerCase();
-  const imageTypes = { png: "image/png", jpeg: "image/jpeg", jpg: "image/jpeg", webp: "image/webp", gif: "image/gif" };
+  const imageTypes = { png: "image/png", jpeg: "image/jpeg", jpg: "image/jpeg", webp: "image/webp", gif: "image/gif", svg: "image/svg+xml", bmp: "image/bmp" };
   const mime = imageTypes[extension] || file.type;
   const suffix = imageExtensions[mime];
   if (!suffix) {
-    if (["ppt", "library"].includes(target)) {
+    if (["ppt", "library", "poster-refs"].includes(target)) {
       if (documentExtensions.includes(extension)) return file;
-      throw new Error(`无法读取 ${file.name}。请选择受支持的文档、文本或图片。`);
+      throw new Error(`无法读取 ${file.name}。请选择受支持的文档（PDF/Word/PPT/TXT）或图片。`);
     }
-    throw new Error("请选择 PNG、JPEG、WebP 或 GIF 图片。");
+    throw new Error("请选择 PNG、JPEG、WebP、GIF、SVG 或 BMP 图片。");
   }
   const name = pasted ? `粘贴图片-${crypto.randomUUID().slice(0, 8)}${suffix}`
     : imageTypes[extension] ? file.name : `${file.name || "参考图"}${suffix}`;
@@ -4424,32 +4450,49 @@ async function acceptFiles(files, target, pasted = false, replaceSource = false)
       "更换底图", () => acceptFiles(files, target, pasted, true));
   }
   const reference = ["reference", "generation-reference"].includes(target);
+  const posterMixed = target === "poster-refs";
+  const posterImageSlots = posterMixed ? posterReferenceTargets.filter(slot => !ui.file[slot]) : [];
+  const posterFreeDocSlots = posterMixed ? posterDocSlots.filter(slot => !ui.file[slot]) : [];
   const slots = reference ? availableReferenceSlots(target === "reference" ? state.image.tool : "image")
     : target === "home" ? homeReferenceSlots.filter(slot => !ui.file[slot])
     : target === "ppt" ? pptSlots.filter(slot => !ui.file[slot])
-    : target === "poster-refs" ? posterReferenceTargets.filter(slot => !ui.file[slot])
+    : posterMixed ? [...posterImageSlots, ...posterFreeDocSlots]
     : target === "poster-reference" ? posterReferenceSlots.filter(slot => !ui.file[slot]) : [target];
   if (!slots.length) return notify(target === "home" ? "首页最多添加 9 张参考图，请先移除一张。" : "上传位置已满，请先移除一个文件。");
   const owner = identity;
   const imageDocument = state.image;
   const posterDocument = state.poster;
   const pptDocument = state.ppt;
-  const limit = target === "library" ? files.length : slots.length;
+  const limit = target === "library" || posterMixed ? files.length : slots.length;
   ui.uploading = true;
   ui.uploadTarget = target;
   let count = 0;
+  let imgCursor = 0;
+  let docCursor = 0;
   const errors = [];
   try {
     for (const file of files) {
       if (count >= limit || owner !== identity) break;
       try {
-        const item = await storeFile(normalizeFile(file, target, pasted), owner);
+        const normalized = normalizeFile(file, target, pasted);
+        const isImg = Object.hasOwn(imageExtensions, normalized.type) || /\.(png|jpe?g|webp|gif|svg|bmp)$/i.test(normalized.name);
+        let destSlot = slots[count];
+        if (posterMixed) {
+          if (isImg) {
+            if (imgCursor >= posterImageSlots.length) { errors.push("参考图已达 12 张上限"); continue; }
+            destSlot = posterImageSlots[imgCursor++];
+          } else {
+            if (docCursor >= posterFreeDocSlots.length) { errors.push("参考文档已达 6 份上限"); continue; }
+            destSlot = posterFreeDocSlots[docCursor++];
+          }
+        }
+        const item = await storeFile(normalized, owner);
         if (!item) return;
         if (target === "ppt" && state.ppt !== pptDocument) return;
         if ((reference || target === "image" || target === "home") && state.image !== imageDocument) return;
-        if ((posterReferenceTargets.includes(target) || target === "poster-refs" || target === "logo" || target === "qr") && state.poster !== posterDocument) return;
-        if (target !== "library") assignFile(slots[count], item);
-        if (target === "reference") workspaceRegions.attach(slots[count]);
+        if ((posterReferenceTargets.includes(target) || posterMixed || target === "poster-badge" || target === "logo" || target === "qr") && state.poster !== posterDocument) return;
+        if (target !== "library") assignFile(destSlot, item);
+        if (target === "reference") workspaceRegions.attach(destSlot);
         count++;
       } catch (error) { errors.push(error.message); }
     }
@@ -4618,6 +4661,57 @@ content.addEventListener("dragstart", event => {
 });
 content.addEventListener("dragend", () => {
   content.querySelectorAll(".is-drop-target").forEach(zone => zone.classList.remove("is-drop-target"));
+});
+let posterBadgeDrag = null;
+content.addEventListener("pointerdown", event => {
+  if (event.button !== 0 || !(event.target instanceof Element)) return;
+  const resizeHandle = event.target.closest("[data-badge-resize]");
+  const dragBox = event.target.closest("[data-badge-drag]");
+  const placer = event.target.closest("[data-badge-placer]");
+  if (!placer || !dragBox) return;
+  event.preventDefault();
+  const rect = placer.getBoundingClientRect();
+  const badge = posterBadgeState();
+  posterBadgeDrag = {
+    mode: resizeHandle ? "resize" : "move",
+    placer,
+    dragBox,
+    rect,
+    startX: event.clientX,
+    startY: event.clientY,
+    origX: badge.x,
+    origY: badge.y,
+    origScale: badge.scale
+  };
+  dragBox.setPointerCapture?.(event.pointerId);
+});
+window.addEventListener("pointermove", event => {
+  if (!posterBadgeDrag) return;
+  const d = posterBadgeDrag;
+  const badge = posterBadgeState();
+  if (d.mode === "move") {
+    const dx = (event.clientX - d.startX) / Math.max(1, d.rect.width);
+    const dy = (event.clientY - d.startY) / Math.max(1, d.rect.height);
+    badge.x = Math.max(0.08, Math.min(0.92, d.origX + dx));
+    badge.y = Math.max(0.06, Math.min(0.94, d.origY + dy));
+  } else {
+    const dx = (event.clientX - d.startX) / Math.max(1, d.rect.width);
+    badge.scale = Math.max(0.12, Math.min(0.80, d.origScale + dx * 1.6));
+  }
+  const xPct = Math.round(badge.x * 100);
+  const yPct = Math.round(badge.y * 100);
+  const wPct = Math.round(badge.scale * 100);
+  d.dragBox.style.left = `${xPct}%`;
+  d.dragBox.style.top = `${yPct}%`;
+  d.dragBox.style.width = `${wPct}%`;
+  const readout = d.placer.parentElement?.querySelector("[data-badge-coords]");
+  if (readout) readout.textContent = `X ${xPct}% · Y ${yPct}% · 宽 ${wPct}%`;
+});
+window.addEventListener("pointerup", () => {
+  if (!posterBadgeDrag) return;
+  posterBadgeDrag = null;
+  save();
+  updatePosterPreview();
 });
 content.addEventListener("scroll", event => {
   if (event.target.matches?.("[data-studio-asset-rail]")) syncStudioAssetArrows();

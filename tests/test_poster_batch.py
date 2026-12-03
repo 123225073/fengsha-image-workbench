@@ -1,15 +1,27 @@
 import unittest
 import commercial_projects as projects
 import commercial_workspace as commercial
+import workspace_server as server
 
 
 class PosterBatchBackendTests(unittest.TestCase):
-    def test_poster_scope_uploads_supports_twelve_references(self):
+    def test_detect_image_mime_handles_mismatched_and_svg_gif(self):
+        self.assertEqual(server.detect_image_mime(b"\x89PNG\r\n\x1a\nrest"), "image/png")
+        self.assertEqual(server.detect_image_mime(b"\xff\xd8\xff\xe0rest"), "image/jpeg")
+        self.assertEqual(server.detect_image_mime(b"GIF89arest"), "image/gif")
+        self.assertEqual(server.detect_image_mime(b"RIFF1234WEBPrest"), "image/webp")
+        self.assertEqual(server.detect_image_mime(b'<svg xmlns="http://www.w3.org/2000/svg"></svg>'), "image/svg+xml")
+        self.assertIsNone(server.detect_image_mime(b"not an image"))
+
+    def test_poster_scope_uploads_supports_twelve_references_docs_and_badge(self):
         poster_slots = projects.SCOPE_UPLOADS["poster"]
         self.assertIn("poster-product", poster_slots)
         self.assertIn("poster-reference", poster_slots)
+        self.assertIn("poster-badge", poster_slots)
         for i in range(2, 12):
             self.assertIn(f"poster-reference{i}", poster_slots)
+        for i in range(1, 7):
+            self.assertIn(f"poster-doc{i}", poster_slots)
         self.assertIn("logo", poster_slots)
         self.assertIn("qr", poster_slots)
 
