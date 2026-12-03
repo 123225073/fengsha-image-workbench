@@ -955,8 +955,8 @@ function posterView() {
                 ${estGenerateCost && !(batchQueueStats.activeCount || batchQueueStats.queuedCount) ? `<small>约 ${estGenerateCost} 积分</small>` : ""}
               </button>`
             : `<button type="button" class="btn btn-primary poster-generate-cta${languageBusy ? " is-busy" : ""}" data-action="poster-batch-plan" ${languageBusy ? "disabled" : ""}>
-                <span>${languageBusy ? "AI 正在批量策划…" : `✨ AI 批量策划（${batch.count} 套）`}</span>
-                <small>先提案后出图</small>
+                <span>${languageBusy ? "✨ AI 正在流式策划…" : `✨ AI 批量策划（${batch.count} 套）`}</span>
+                <small>${languageBusy ? `<i data-batch-btn-timer>${posterBatchStream.active ? ((Date.now() - posterBatchStream.startedAt) / 1000).toFixed(1) + "s" : "0.0s"}</i>` : "先提案后出图"}</small>
               </button>`)
           : `<button type="button" class="btn btn-primary poster-generate-cta${activeJobs.length || submitting ? " is-busy" : ""}" data-action="poster-generate-master" ${submitting || languageBusy ? "disabled" : ""}>
               <span>${submitting ? "正在提交任务…" : `✨ 生成主海报（${batchCount} 张）`}</span>
@@ -1452,6 +1452,105 @@ const posterBatchRuntime = {
   documentId: ""
 };
 
+const posterBatchStream = {
+  active: false,
+  startedAt: 0,
+  targetCount: 0,
+  baseCount: 0,
+  chars: 0,
+  summary: "",
+  stage: "",
+  tail: "",
+  timer: null
+};
+
+function startPosterBatchStreamTimer() {
+  stopPosterBatchStreamTimer();
+  posterBatchStream.timer = setInterval(() => {
+    if (!posterBatchStream.active) return stopPosterBatchStreamTimer();
+    const sec = ((Date.now() - posterBatchStream.startedAt) / 1000).toFixed(1);
+    const el = typeof content !== "undefined" && content?.querySelector?.("[data-batch-stream-timer]");
+    if (el) el.textContent = `${sec}s`;
+    const btnTimer = typeof content !== "undefined" && content?.querySelector?.("[data-batch-btn-timer]");
+    if (btnTimer) btnTimer.textContent = `${sec}s`;
+  }, 100);
+}
+
+function stopPosterBatchStreamTimer() {
+  if (posterBatchStream.timer) {
+    clearInterval(posterBatchStream.timer);
+    posterBatchStream.timer = null;
+  }
+}
+
+function extractStreamingBatchProgress(rawText) {
+  let summary = "";
+  const sumMatch = rawText.match(/"summary"\s*:\s*"((?:[^"\\]|\\.)*)"/);
+  if (sumMatch) {
+    try { summary = JSON.parse(`"${sumMatch[1]}"`); } catch { summary = sumMatch[1]; }
+  }
+  const cards = [];
+  const cardsKey = rawText.indexOf('"cards"');
+  const arrStart = cardsKey >= 0 ? rawText.indexOf("[", cardsKey) : rawText.indexOf("[");
+  if (arrStart >= 0) {
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    let objStart = -1;
+    for (let i = arrStart + 1; i < rawText.length; i++) {
+      const ch = rawText[i];
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (ch === "\\") escaped = true;
+        else if (ch === '"') inString = false;
+        continue;
+      }
+      if (ch === '"') { inString = true; continue; }
+      if (ch === "{") {
+        if (depth === 0) objStart = i;
+        depth++;
+      } else if (ch === "}") {
+        depth--;
+        if (depth === 0 && objStart >= 0) {
+          const chunk = rawText.slice(objStart, i + 1);
+          try {
+            const parsed = JSON.parse(chunk);
+            if (parsed && typeof parsed === "object") cards.push(parsed);
+          } catch {}
+          objStart = -1;
+        }
+      } else if (ch === "]" && depth === 0) {
+        break;
+      }
+    }
+  }
+  return {summary, cards};
+}
+
+function posterBatchStreamBanner() {
+  if (!posterBatchStream.active) return "";
+  const sec = ((Date.now() - posterBatchStream.startedAt) / 1000).toFixed(1);
+  const doneNow = Math.max(0, (state.poster?.batch?.cards?.length || 0) - posterBatchStream.baseCount);
+  const total = Math.max(1, posterBatchStream.targetCount);
+  const pct = Math.min(96, Math.max(8, Math.round(((doneNow + 0.35) / total) * 100)));
+  return `<section class="poster-batch-stream-banner" aria-live="polite">
+    <div class="poster-batch-stream-head">
+      <div class="row">
+        <span class="poster-live-badge"><i class="poster-live-dot"></i> <span data-batch-stream-stage>${esc(posterBatchStream.stage || "AI 正在识图并流式构思套图方案…")}</span></span>
+        <span class="poster-stream-counter">已出 <b>${doneNow}/${total}</b> 套</span>
+      </div>
+      <div class="row poster-stream-metrics">
+        <span class="meta" data-batch-stream-chars>${posterBatchStream.chars ? `已输出 ${posterBatchStream.chars} 字` : "正在连接模型…"}</span>
+        <span class="poster-stream-timer" data-batch-stream-timer>${sec}s</span>
+      </div>
+    </div>
+    <div class="poster-gen-bar"><i style="width:${pct}%"></i></div>
+    ${posterBatchStream.summary
+      ? `<p class="poster-batch-stream-summary"><b>AI 识图洞察：</b>${esc(posterBatchStream.summary)}</p>`
+      : `<p class="poster-batch-stream-tail" data-batch-stream-tail>${esc(posterBatchStream.tail || "正在深度识别参考图主体、界面内容与卖点…")}</p>`}
+  </section>`;
+}
+
 function posterRefEntries() {
   return posterReferenceTargets
     .filter(slot => ui.file[slot]?.url)
@@ -1650,7 +1749,7 @@ function posterBatchMatrixStage(poster, batch, planningBusy) {
   const queueRunning = stats.activeCount > 0 || stats.queuedCount > 0;
   const allSelected = cards.length > 0 && selectedCards.length === cards.length;
 
-  if (!cards.length) {
+  if (!cards.length && !posterBatchStream.active) {
     return `<div class="poster-batch-empty">
       <div class="poster-batch-empty-inner">
         <span class="poster-badge-ready">✨ AI 多维套图策划</span>
@@ -1669,8 +1768,13 @@ function posterBatchMatrixStage(poster, batch, planningBusy) {
     </div>`;
   }
 
+  const remainingSkeletons = posterBatchStream.active
+    ? Math.max(0, Math.min(8, posterBatchStream.baseCount + posterBatchStream.targetCount - cards.length))
+    : 0;
+
   return `<div class="poster-batch-stage">
-    <div class="poster-batch-bar">
+    ${posterBatchStreamBanner()}
+    ${cards.length ? `<div class="poster-batch-bar">
       <div class="poster-batch-bar-left">
         ${batch.summary ? `<p class="poster-batch-summary"><b>AI 洞察：</b>${esc(batch.summary)}</p>` : ""}
         <div class="row poster-batch-meta-pills">
@@ -1691,7 +1795,7 @@ function posterBatchMatrixStage(poster, batch, planningBusy) {
           : `<button type="button" class="btn btn-primary" data-action="poster-batch-run" ${!selectedCards.length || planningBusy ? "disabled" : ""}>🚀 一键生成选中 (${selectedCards.length} 张)</button>`}
         <button type="button" class="btn btn-ghost" data-action="poster-batch-clear" ${queueRunning ? "disabled" : ""}>清空</button>
       </div>
-    </div>
+    </div>` : ""}
 
     <div class="poster-batch-grid">
       ${cards.map((card, idx) => {
@@ -1775,6 +1879,29 @@ function posterBatchMatrixStage(poster, batch, planningBusy) {
           </footer>
         </article>`;
       }).join("")}
+      ${Array.from({length: remainingSkeletons}, (_, sIdx) => {
+        const num = cards.length + sIdx + 1;
+        return `<article class="poster-batch-card is-skeleton" aria-busy="true">
+          <div class="poster-batch-skel-head">
+            <span class="poster-batch-num">#${num}</span>
+            <span class="poster-batch-skel-bar" style="width:52%"></span>
+          </div>
+          <div class="poster-batch-card-media is-pending">
+            <div class="poster-gen-canvas">
+              <div class="poster-gen-aurora" aria-hidden="true"></div>
+              <div class="poster-gen-scanline" aria-hidden="true"></div>
+              <div class="poster-gen-center">
+                <div class="poster-gen-orb is-sm" aria-hidden="true"></div>
+                <strong>${sIdx === 0 ? `正在流式构思方案 #${num}…` : `等待构思方案 #${num}`}</strong>
+              </div>
+            </div>
+          </div>
+          <div class="poster-batch-skel-lines">
+            <span class="poster-batch-skel-bar" style="width:76%"></span>
+            <span class="poster-batch-skel-bar" style="width:92%"></span>
+          </div>
+        </article>`;
+      }).join("")}
     </div>
   </div>`;
 }
@@ -1836,13 +1963,50 @@ async function posterBatchPlan(mode = "plan", targetCardId = null) {
 
   pending.set("poster-batch-plan", true);
   poster.previewTab = "batch";
+  const initialBaseCards = mode === "plan" || mode === "refine" ? [] : [...batch.cards];
+  if (mode === "plan") {
+    batch.cards = [];
+    batch.summary = "";
+  }
+  Object.assign(posterBatchStream, {
+    active: true,
+    startedAt: Date.now(),
+    targetCount,
+    baseCount: initialBaseCards.length,
+    chars: 0,
+    summary: mode === "plan" || mode === "refine" ? "" : (batch.summary || ""),
+    stage: assetIds.length ? `正在识图分析 ${assetIds.length} 张参考素材并流式构思…` : "AI 正在流式构思套图方案…",
+    tail: ""
+  });
+  startPosterBatchStreamTimer();
   if (ui.route === "poster") render();
+
+  const normalizeStreamCard = (item, fallbackIdx) => ({
+    id: crypto.randomUUID(),
+    angle: String(item.angle || item.tag || `方向 ${fallbackIdx}`).slice(0, 28),
+    title: String(item.title || "").slice(0, 36),
+    subtitle: String(item.subtitle || "").slice(0, 64),
+    badge: String(item.badge || item.date || "").slice(0, 32),
+    styleKey: posterStyleCards.some(s => s.id === item.styleKey) ? item.styleKey : "campaign",
+    formatId: posterFormats.some(f => f.id === item.formatId) ? item.formatId : format.id,
+    imageIndexes: Array.isArray(item.imageIndexes)
+      ? [...new Set(item.imageIndexes.map(Number).filter(n => Number.isInteger(n) && n >= 1 && n <= assetIds.length))]
+      : (assetIds.length ? [((fallbackIdx - 1) % assetIds.length) + 1] : []),
+    prompt: String(item.prompt || "").slice(0, 2000),
+    selected: true,
+    status: "draft",
+    jobId: "",
+    assetId: "",
+    error: "",
+    editingPrompt: false
+  });
 
   try {
     let remaining = targetCount;
-    let accumulated = mode === "plan" || mode === "refine" ? [] : [...batch.cards];
-    let firstSummary = mode === "plan" || mode === "refine" ? "" : (batch.summary || "");
-    const existingForPrompt = () => (mode === "refine" && accumulated.length === 0 ? batch.cards : accumulated).map(c => ({
+    let accumulated = [...initialBaseCards];
+    let firstSummary = posterBatchStream.summary;
+    const refineSourceCards = mode === "refine" ? [...batch.cards] : [];
+    const existingForPrompt = () => (mode === "refine" && accumulated.length === 0 ? refineSourceCards : accumulated).map(c => ({
       angle: c.angle, title: c.title, subtitle: c.subtitle, styleKey: c.styleKey
     }));
 
@@ -1852,7 +2016,7 @@ async function posterBatchPlan(mode = "plan", targetCardId = null) {
       const effectiveMode = mode === "reroll-card"
         ? "append"
         : ((mode === "plan" || mode === "refine") && accumulated.length > 0 ? "append" : mode);
-      const result = await api("poster/plan-batch", "POST", {
+      const payload = {
         modelId: chatModel.id,
         tokenRates: chatModel.tokenRates,
         requestId: crypto.randomUUID(),
@@ -1868,15 +2032,62 @@ async function posterBatchPlan(mode = "plan", targetCardId = null) {
         assetIds,
         productId: ui.file["poster-product"]?.id || null,
         existingCards: existingForPrompt()
-      });
+      };
+
+      let rawStream = "";
+      let streamedCount = 0;
+      let streamedCards = [];
+      const onDelta = delta => {
+        if (owner !== identity || poster !== state.poster) return;
+        rawStream += delta;
+        posterBatchStream.chars += delta.length;
+        const cleanTail = rawStream.replace(/[\r\n\s]+/g, " ").slice(-90);
+        posterBatchStream.tail = cleanTail;
+        const charsEl = typeof content !== "undefined" && content?.querySelector?.("[data-batch-stream-chars]");
+        if (charsEl) charsEl.textContent = `已输出 ${posterBatchStream.chars} 字`;
+        const tailEl = typeof content !== "undefined" && content?.querySelector?.("[data-batch-stream-tail]");
+        if (tailEl) tailEl.textContent = cleanTail;
+
+        const prog = extractStreamingBatchProgress(rawStream);
+        let shouldRender = false;
+        if (prog.summary && prog.summary !== posterBatchStream.summary) {
+          posterBatchStream.summary = prog.summary;
+          if (!firstSummary) firstSummary = prog.summary;
+          batch.summary = firstSummary;
+          shouldRender = true;
+        }
+        if (mode !== "reroll-card" && prog.cards.length > streamedCount) {
+          while (streamedCount < prog.cards.length) {
+            streamedCards.push(normalizeStreamCard(prog.cards[streamedCount], accumulated.length + streamedCount + 1));
+            streamedCount++;
+          }
+          batch.cards = [...accumulated, ...streamedCards];
+          posterBatchStream.stage = `已流式生成 ${batch.cards.length - initialBaseCards.length}/${targetCount} 套方案，继续构思中…`;
+          shouldRender = true;
+        }
+        if (shouldRender && ui.route === "poster") render();
+      };
+
+      const result = typeof streamLanguage === "function"
+        ? await streamLanguage("poster/plan-batch", payload, onDelta, event => {
+            if (event?.type === "started") {
+              posterBatchStream.stage = assetIds.length
+                ? `模型已响应，正在读取 ${assetIds.length} 张参考图…`
+                : "模型已响应，正在流式输出方案…";
+              const stageEl = typeof content !== "undefined" && content?.querySelector?.("[data-batch-stream-stage]");
+              if (stageEl) stageEl.textContent = posterBatchStream.stage;
+            }
+          })
+        : await api("poster/plan-batch", "POST", payload);
+
       if (owner !== identity || poster !== state.poster) return;
       if (result?.billing) updateWallet(result.billing);
       const plan = result?.plan;
       if (!plan?.cards?.length) break;
       if (plan.summary && !firstSummary) firstSummary = plan.summary;
 
-      const mapped = plan.cards.map(item => ({
-        id: crypto.randomUUID(),
+      const mapped = plan.cards.map((item, idx) => ({
+        id: streamedCards[idx]?.id || crypto.randomUUID(),
         angle: item.angle,
         title: item.title,
         subtitle: item.subtitle,
@@ -1919,6 +2130,8 @@ async function posterBatchPlan(mode = "plan", targetCardId = null) {
     notify(error.message || "AI 批量策划失败，请稍后重试。");
   } finally {
     if (owner === identity) {
+      posterBatchStream.active = false;
+      stopPosterBatchStreamTimer();
       pending.delete("poster-batch-plan");
       if (ui.route === "poster") render();
     }

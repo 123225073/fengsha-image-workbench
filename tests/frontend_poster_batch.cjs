@@ -120,12 +120,19 @@ vm.runInContext(posterCode, box);
   assert.equal(dispatchedRequests.length, 5);
   assert.equal(vm.runInContext('posterBatchRuntime.queuedIds.length', box), 11);
 
-  // 6. Right-click copy image exists in both HTML menu and media.js
+  // 6. Incremental streaming JSON parser extracts summary and completed cards mid-stream
+  const partialJson = '{"summary":"识别到6张篮球小程序截图","cards":[{"angle":"场景大片","title":"来佛山组一局","subtitle":"一键约球","prompt":"夜景球场"},{"angle":"多屏展示","title":"缺人找球友';
+  const parsedStream = box.extractStreamingBatchProgress(partialJson);
+  assert.equal(parsedStream.summary, '识别到6张篮球小程序截图');
+  assert.equal(parsedStream.cards.length, 1);
+  assert.equal(parsedStream.cards[0].angle, '场景大片');
+
+  // 7. Right-click copy image exists in both HTML menu and media.js
   assert.ok(htmlCode.includes('data-media-menu="copy"'));
   assert.ok(htmlCode.includes('data-media-action="copy"'));
   assert.ok(mediaCode.includes('async function copyImage'));
 
-  console.log('PASS: all poster batch, queue, multi-ref drag, and copy-image checks passed!');
+  console.log('PASS: all poster batch, streaming parser, queue, multi-ref drag, and copy-image checks passed!');
 })().catch(err => {
   console.error(err);
   process.exitCode = 1;
