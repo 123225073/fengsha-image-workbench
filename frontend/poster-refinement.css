@@ -1253,6 +1253,9 @@
 .poster-batch-fmt-field { margin-top: 6px; }
 .poster-batch-plan-actions { margin-top: 8px; gap: 6px; }
 .poster-batch-plan-actions .btn { flex: 1; min-height: 32px; font-size: 12.5px; }
+.poster-generate-cta span,
+.poster-generate-cta small { white-space: nowrap; }
+.poster-generate-cta small { font-size: 12px; opacity: .82; font-weight: 500; }
 .poster-batch-followup-card .row { margin-top: 6px; gap: 6px; }
 .poster-batch-followup-card .btn { flex: 1; min-height: 30px; font-size: 12px; }
 

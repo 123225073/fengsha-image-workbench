@@ -950,13 +950,13 @@ function posterView() {
           ? (hasBatchCards
             ? `<button type="button" class="btn btn-primary poster-generate-cta${batchQueueStats.activeCount || batchQueueStats.queuedCount ? " is-busy" : ""}" data-action="poster-batch-run" ${!selectedBatchCards.length || languageBusy || batchQueueStats.activeCount || batchQueueStats.queuedCount ? "disabled" : ""}>
                 <span>${batchQueueStats.activeCount || batchQueueStats.queuedCount
-                  ? `生成队列运行中（${batchQueueStats.activeCount} 进行 / ${batchQueueStats.queuedCount} 排队）`
-                  : `🚀 一键生成选中方案（${selectedBatchCards.length} 张）`}</span>
+                  ? `生成中 ${batchQueueStats.activeCount} · 排队 ${batchQueueStats.queuedCount}`
+                  : `🚀 一键生成（${selectedBatchCards.length} 张）`}</span>
                 ${estGenerateCost && !(batchQueueStats.activeCount || batchQueueStats.queuedCount) ? `<small>约 ${estGenerateCost} 积分</small>` : ""}
               </button>`
             : `<button type="button" class="btn btn-primary poster-generate-cta${languageBusy ? " is-busy" : ""}" data-action="poster-batch-plan" ${languageBusy ? "disabled" : ""}>
-                <span>${languageBusy ? "AI 正在批量策划方案…" : `✨ AI 批量策划（${batch.count} 套方案）`}</span>
-                <small>先出提案卡片，审核后再出图</small>
+                <span>${languageBusy ? "AI 正在批量策划…" : `✨ AI 批量策划（${batch.count} 套）`}</span>
+                <small>先提案后出图</small>
               </button>`)
           : `<button type="button" class="btn btn-primary poster-generate-cta${activeJobs.length || submitting ? " is-busy" : ""}" data-action="poster-generate-master" ${submitting || languageBusy ? "disabled" : ""}>
               <span>${submitting ? "正在提交任务…" : `✨ 生成主海报（${batchCount} 张）`}</span>
@@ -1602,12 +1602,12 @@ function posterBatchPlannerPanel(poster, batch, refCount, busy) {
           ${posterFormats.map(f => `<option value="${f.id}"${batch.formatId === f.id ? " selected" : ""}>${esc(posterFormatLabel(f))}（${f.ratio} · ${f.width}×${f.height}）</option>`).join("")}
         </select>
       </label>
-      <div class="row poster-batch-plan-actions">
+      ${hasCards ? `<div class="row poster-batch-plan-actions">
         <button type="button" class="btn btn-secondary" data-action="poster-batch-plan" ${busy ? "disabled" : ""}>
-          ${busy ? "AI 策划中…" : hasCards ? `↻ 重新策划 ${batch.count} 套` : `✨ AI 批量策划 ${batch.count} 套`}
+          ${busy ? "AI 策划中…" : `↻ 重新策划 ${batch.count} 套`}
         </button>
-        ${hasCards ? `<button type="button" class="btn btn-ghost" data-action="poster-batch-append" ${busy ? "disabled" : ""}>＋ AI 追加</button>` : ""}
-      </div>
+        <button type="button" class="btn btn-ghost" data-action="poster-batch-append" ${busy ? "disabled" : ""}>＋ AI 追加</button>
+      </div>` : ""}
     </section>
 
     ${hasCards ? `<section class="poster-step-card poster-batch-followup-card">

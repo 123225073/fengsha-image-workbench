@@ -3972,7 +3972,7 @@ content.addEventListener("input", event => {
       }
       const footerCta = content.querySelector('.poster-creator-footer [data-action="poster-batch-plan"] span');
       if (footerCta && !pending.has("poster-batch-plan")) {
-        footerCta.textContent = `✨ AI 批量策划（${n} 套方案）`;
+        footerCta.textContent = `✨ AI 批量策划（${n} 套）`;
       }
       return;
     }
