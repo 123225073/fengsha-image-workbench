@@ -11,6 +11,8 @@ let planCalls = 0;
 
 const box = {
   crypto: require('node:crypto').webcrypto,
+  setInterval,
+  clearInterval,
   pending: new Map(),
   identity: 'user-1',
   account: { id: 'acc-1' },
