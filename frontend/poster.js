@@ -21,7 +21,7 @@ const posterReferenceSlots = [
 ];
 const posterReferenceTargets = ["poster-product", ...posterReferenceSlots];
 const POSTER_MAX_REFERENCES = posterReferenceTargets.length;
-const POSTER_BATCH_CONCURRENCY = 3;
+const POSTER_JOBS_PER_REQUEST = 12;
 const posterBatchStrategies = [
   {id: "explore", name: "AI 智能多维探索", desc: "自动拆解不同营销视角、构图与画风，适合发散比稿"},
   {id: "styles", name: "同文案 · 多风格", desc: "核心文案一致，一次性对比多种商业视觉风格"},
@@ -1454,9 +1454,12 @@ const posterBatchRuntime = {
 
 const posterBatchStream = {
   active: false,
+  mode: "plan",
   startedAt: 0,
   targetCount: 0,
   baseCount: 0,
+  refinedDone: 0,
+  refiningIds: new Set(),
   chars: 0,
   summary: "",
   stage: "",
@@ -1530,14 +1533,17 @@ function extractStreamingBatchProgress(rawText) {
 function posterBatchStreamBanner() {
   if (!posterBatchStream.active) return "";
   const sec = ((Date.now() - posterBatchStream.startedAt) / 1000).toFixed(1);
-  const doneNow = Math.max(0, (state.poster?.batch?.cards?.length || 0) - posterBatchStream.baseCount);
+  const isRefine = posterBatchStream.mode === "refine";
+  const doneNow = isRefine
+    ? posterBatchStream.refinedDone
+    : Math.max(0, (state.poster?.batch?.cards?.length || 0) - posterBatchStream.baseCount);
   const total = Math.max(1, posterBatchStream.targetCount);
   const pct = Math.min(96, Math.max(8, Math.round(((doneNow + 0.35) / total) * 100)));
   return `<section class="poster-batch-stream-banner" aria-live="polite">
     <div class="poster-batch-stream-head">
       <div class="row">
         <span class="poster-live-badge"><i class="poster-live-dot"></i> <span data-batch-stream-stage>${esc(posterBatchStream.stage || "AI 正在识图并流式构思套图方案…")}</span></span>
-        <span class="poster-stream-counter">已出 <b>${doneNow}/${total}</b> 套</span>
+        <span class="poster-stream-counter">${isRefine ? "已优化" : "已出"} <b>${doneNow}/${total}</b> 套</span>
       </div>
       <div class="row poster-stream-metrics">
         <span class="meta" data-batch-stream-chars>${posterBatchStream.chars ? `已输出 ${posterBatchStream.chars} 字` : "正在连接模型…"}</span>
@@ -1768,7 +1774,7 @@ function posterBatchMatrixStage(poster, batch, planningBusy) {
     </div>`;
   }
 
-  const remainingSkeletons = posterBatchStream.active
+  const remainingSkeletons = posterBatchStream.active && posterBatchStream.mode !== "refine" && posterBatchStream.mode !== "reroll-card"
     ? Math.max(0, Math.min(8, posterBatchStream.baseCount + posterBatchStream.targetCount - cards.length))
     : 0;
 
@@ -1780,7 +1786,7 @@ function posterBatchMatrixStage(poster, batch, planningBusy) {
         <div class="row poster-batch-meta-pills">
           <span class="poster-pill-subtle">共 ${cards.length} 套 · 已选 ${selectedCards.length} 张</span>
           <span class="poster-pill-subtle">预计 ${estCost} 积分</span>
-          <span class="poster-pill-subtle">并发 ${POSTER_BATCH_CONCURRENCY} 张 / 超出自动排队</span>
+          <span class="poster-pill-subtle">并发上限按后台任务设置自动调度</span>
           ${stats.doneCount ? `<span class="poster-pill-accent">已完成 ${stats.doneCount} 张</span>` : ""}
           ${stats.failedCount ? `<span class="poster-pill-warn">失败 ${stats.failedCount} 张</span>` : ""}
         </div>
@@ -1811,8 +1817,9 @@ function posterBatchMatrixStage(poster, batch, planningBusy) {
         const elapsed = isRunning && Number.isFinite(job.created) ? jobSeconds(job.created) : 0;
         const prog = isRunning ? posterProgressInfo(elapsed, job.status) : null;
         const showEditor = !asset || Boolean(card.editingPrompt);
+        const isRefining = posterBatchStream.active && posterBatchStream.refiningIds.has(card.id);
 
-        return `<article class="poster-batch-card${checked ? " is-selected" : ""}${isRunning ? " is-running" : ""}${isQueued ? " is-queued" : ""}${approved ? " is-approved" : ""}" data-batch-card="${esc(card.id)}">
+        return `<article class="poster-batch-card${checked ? " is-selected" : ""}${isRunning ? " is-running" : ""}${isQueued ? " is-queued" : ""}${approved ? " is-approved" : ""}${isRefining ? " is-refining" : ""}" data-batch-card="${esc(card.id)}">
           <header class="poster-batch-card-head">
             <label class="poster-batch-check">
               <input type="checkbox" data-batch-toggle="${esc(card.id)}" ${checked ? "checked" : ""}>
@@ -1963,50 +1970,142 @@ async function posterBatchPlan(mode = "plan", targetCardId = null) {
 
   pending.set("poster-batch-plan", true);
   poster.previewTab = "batch";
-  const initialBaseCards = mode === "plan" || mode === "refine" ? [] : [...batch.cards];
+  const isRefineMode = mode === "refine" && batch.cards.length > 0;
+  const initialBaseCards = mode === "plan" ? [] : [...batch.cards];
   if (mode === "plan") {
     batch.cards = [];
     batch.summary = "";
   }
   Object.assign(posterBatchStream, {
     active: true,
+    mode,
     startedAt: Date.now(),
-    targetCount,
+    targetCount: isRefineMode ? batch.cards.length : targetCount,
     baseCount: initialBaseCards.length,
+    refinedDone: 0,
+    refiningIds: new Set(),
     chars: 0,
-    summary: mode === "plan" || mode === "refine" ? "" : (batch.summary || ""),
-    stage: assetIds.length ? `正在识图分析 ${assetIds.length} 张参考素材并流式构思…` : "AI 正在流式构思套图方案…",
+    summary: mode === "plan" ? "" : (batch.summary || ""),
+    stage: isRefineMode
+      ? `正在按指令原地优化全部 ${batch.cards.length} 套方案…`
+      : (assetIds.length ? `正在识图分析 ${assetIds.length} 张参考素材并流式构思…` : "AI 正在流式构思套图方案…"),
     tail: ""
   });
   startPosterBatchStreamTimer();
   if (ui.route === "poster") render();
 
-  const normalizeStreamCard = (item, fallbackIdx) => ({
-    id: crypto.randomUUID(),
-    angle: String(item.angle || item.tag || `方向 ${fallbackIdx}`).slice(0, 28),
-    title: String(item.title || "").slice(0, 36),
-    subtitle: String(item.subtitle || "").slice(0, 64),
-    badge: String(item.badge || item.date || "").slice(0, 32),
-    styleKey: posterStyleCards.some(s => s.id === item.styleKey) ? item.styleKey : "campaign",
-    formatId: posterFormats.some(f => f.id === item.formatId) ? item.formatId : format.id,
-    imageIndexes: Array.isArray(item.imageIndexes)
+  const normalizeStreamCard = (item, fallbackIdx, keepCard = null) => ({
+    id: keepCard?.id || crypto.randomUUID(),
+    angle: String(item.angle || item.tag || keepCard?.angle || `方向 ${fallbackIdx}`).slice(0, 28),
+    title: String(item.title || keepCard?.title || "").slice(0, 36),
+    subtitle: String(item.subtitle || keepCard?.subtitle || "").slice(0, 64),
+    badge: String(item.badge || item.date || keepCard?.badge || "").slice(0, 32),
+    styleKey: posterStyleCards.some(s => s.id === item.styleKey) ? item.styleKey : (keepCard?.styleKey || "campaign"),
+    formatId: posterFormats.some(f => f.id === item.formatId) ? item.formatId : (keepCard?.formatId || format.id),
+    imageIndexes: Array.isArray(item.imageIndexes) && item.imageIndexes.length
       ? [...new Set(item.imageIndexes.map(Number).filter(n => Number.isInteger(n) && n >= 1 && n <= assetIds.length))]
-      : (assetIds.length ? [((fallbackIdx - 1) % assetIds.length) + 1] : []),
-    prompt: String(item.prompt || "").slice(0, 2000),
-    selected: true,
-    status: "draft",
-    jobId: "",
-    assetId: "",
+      : (keepCard?.imageIndexes || (assetIds.length ? [((fallbackIdx - 1) % assetIds.length) + 1] : [])),
+    prompt: String(item.prompt || keepCard?.prompt || "").slice(0, 2000),
+    selected: keepCard ? keepCard.selected !== false : true,
+    status: keepCard?.assetId ? keepCard.status : "draft",
+    jobId: keepCard?.jobId || "",
+    assetId: keepCard?.assetId || "",
     error: "",
-    editingPrompt: false
+    editingPrompt: Boolean(keepCard?.editingPrompt)
   });
 
   try {
+    if (isRefineMode) {
+      const refineChunkSize = 6;
+      const totalCards = batch.cards.length;
+      for (let offset = 0; offset < totalCards; offset += refineChunkSize) {
+        if (owner !== identity || poster !== state.poster) return;
+        const slice = batch.cards.slice(offset, offset + refineChunkSize);
+        posterBatchStream.refiningIds = new Set(slice.map(c => c.id));
+        posterBatchStream.stage = `正在按指令优化第 ${offset + 1}~${offset + slice.length} / ${totalCards} 套方案…`;
+        if (ui.route === "poster") render();
+
+        const payload = {
+          modelId: chatModel.id,
+          tokenRates: chatModel.tokenRates,
+          requestId: crypto.randomUUID(),
+          brief,
+          instruction,
+          strategy: batch.strategy,
+          mode: "refine",
+          count: slice.length,
+          defaultFormat: format.id,
+          formatLabel: `${posterFormatLabel(format)}（${format.ratio}）`,
+          assetIds,
+          productId: ui.file["poster-product"]?.id || null,
+          existingCards: slice.map(c => ({
+            angle: c.angle, title: c.title, subtitle: c.subtitle,
+            styleKey: c.styleKey, imageIndexes: c.imageIndexes, prompt: c.prompt
+          }))
+        };
+
+        let rawStream = "";
+        let streamedCount = 0;
+        const onDelta = delta => {
+          if (owner !== identity || poster !== state.poster) return;
+          rawStream += delta;
+          posterBatchStream.chars += delta.length;
+          const cleanTail = rawStream.replace(/[\r\n\s]+/g, " ").slice(-90);
+          posterBatchStream.tail = cleanTail;
+          const charsEl = typeof content !== "undefined" && content?.querySelector?.("[data-batch-stream-chars]");
+          if (charsEl) charsEl.textContent = `已输出 ${posterBatchStream.chars} 字`;
+          const tailEl = typeof content !== "undefined" && content?.querySelector?.("[data-batch-stream-tail]");
+          if (tailEl) tailEl.textContent = cleanTail;
+
+          const prog = extractStreamingBatchProgress(rawStream);
+          let shouldRender = false;
+          if (prog.summary && offset === 0 && prog.summary !== posterBatchStream.summary) {
+            posterBatchStream.summary = prog.summary;
+            batch.summary = prog.summary;
+            shouldRender = true;
+          }
+          if (prog.cards.length > streamedCount) {
+            while (streamedCount < prog.cards.length && streamedCount < slice.length) {
+              const targetIdx = offset + streamedCount;
+              const orig = batch.cards[targetIdx];
+              batch.cards[targetIdx] = normalizeStreamCard(prog.cards[streamedCount], targetIdx + 1, orig);
+              posterBatchStream.refiningIds.delete(orig.id);
+              streamedCount++;
+              posterBatchStream.refinedDone = offset + streamedCount;
+            }
+            shouldRender = true;
+          }
+          if (shouldRender && ui.route === "poster") render();
+        };
+
+        const result = typeof streamLanguage === "function"
+          ? await streamLanguage("poster/plan-batch", payload, onDelta)
+          : await api("poster/plan-batch", "POST", payload);
+
+        if (owner !== identity || poster !== state.poster) return;
+        if (result?.billing) updateWallet(result.billing);
+        const plan = result?.plan;
+        if (plan?.summary && offset === 0) batch.summary = plan.summary;
+        if (plan?.cards?.length) {
+          for (let i = 0; i < Math.min(plan.cards.length, slice.length); i++) {
+            const targetIdx = offset + i;
+            batch.cards[targetIdx] = normalizeStreamCard(plan.cards[i], targetIdx + 1, batch.cards[targetIdx]);
+          }
+          posterBatchStream.refinedDone = offset + Math.min(plan.cards.length, slice.length);
+        }
+        save();
+        if (ui.route === "poster") render();
+      }
+      batch.followUp = "";
+      save();
+      notify(`已按指令原地优化全部 ${batch.cards.length} 套方案！`);
+      return;
+    }
+
     let remaining = targetCount;
     let accumulated = [...initialBaseCards];
     let firstSummary = posterBatchStream.summary;
-    const refineSourceCards = mode === "refine" ? [...batch.cards] : [];
-    const existingForPrompt = () => (mode === "refine" && accumulated.length === 0 ? refineSourceCards : accumulated).map(c => ({
+    const existingForPrompt = () => accumulated.map(c => ({
       angle: c.angle, title: c.title, subtitle: c.subtitle, styleKey: c.styleKey
     }));
 
@@ -2015,7 +2114,7 @@ async function posterBatchPlan(mode = "plan", targetCardId = null) {
       const sliceCount = Math.min(chunkSize, remaining);
       const effectiveMode = mode === "reroll-card"
         ? "append"
-        : ((mode === "plan" || mode === "refine") && accumulated.length > 0 ? "append" : mode);
+        : (mode === "plan" && accumulated.length > 0 ? "append" : mode);
       const payload = {
         modelId: chatModel.id,
         tokenRates: chatModel.tokenRates,
@@ -2212,7 +2311,7 @@ function posterBatchStartQueue(singleCardId = null) {
   openModal(
     "确认批量生成套图",
     `共 ${targets.length} 张 · ${model.name} · 预计 ${points(totalCost)} 积分`,
-    `将按最多 ${POSTER_BATCH_CONCURRENCY} 张并发依次排队生成，成品会自动存入作品画廊并支持定稿、复制和延展多尺寸。`,
+    "将直接提交至全站绘图队列，按后台「任务设置」中的同时生成上限自动并发执行，超出上限自动排队，成品自动存入作品画廊。",
     `确认生成 ${targets.length} 张`,
     enqueue
   );
@@ -2224,84 +2323,94 @@ async function posterBatchPumpQueue() {
   if (!poster || poster.documentId !== posterBatchRuntime.documentId || identity !== posterBatchRuntime.owner) return;
   if (!posterBatchRuntime.queuedIds.length) return;
   const batch = posterBatchState(poster);
-  const jobsById = new Map((live.allJobs || []).map(job => [job.id, job]));
-  let activeCount = 0;
-  for (const card of batch.cards) {
-    const job = card.jobId ? jobsById.get(card.jobId) : null;
-    if (job && activeJob(job)) activeCount++;
-  }
-  const availableSlots = POSTER_BATCH_CONCURRENCY - activeCount;
-  if (availableSlots <= 0) return;
 
   posterBatchRuntime.dispatching = true;
   try {
     const ownerId = account?.id;
     if (!ownerId) return;
-    let dispatched = 0;
-    while (dispatched < availableSlots && posterBatchRuntime.queuedIds.length && !posterBatchRuntime.paused) {
+    let totalDispatched = 0;
+
+    while (posterBatchRuntime.queuedIds.length && !posterBatchRuntime.paused) {
       if (identity !== posterBatchRuntime.owner || poster !== state.poster) return;
-      const cardId = posterBatchRuntime.queuedIds.shift();
-      const card = batch.cards.find(c => c.id === cardId);
-      if (!card) continue;
-      const format = posterFormatById(card.formatId || batch.formatId);
-      const rawIds = posterBatchCardImageIds(card);
-      const modelCap = rawIds.length > 1 ? "multiReference" : rawIds.length ? "reference" : "generate";
-      const model = modelFor("image", modelCap, poster.model).selected;
-      if (!model) {
-        card.status = "failed";
-        card.error = "未找到可用的图片模型";
-        continue;
-      }
-      if (model.price > available()) {
-        posterBatchRuntime.queuedIds.unshift(cardId);
-        posterBatchRuntime.paused = true;
-        notify("积分余额不足，剩余排队任务已自动暂停。");
-        break;
-      }
-      const imageIds = posterBatchCardImageIds(card, model);
-      const request = {
-        label: `套图 · ${card.angle || posterFormatLabel(format)}`,
-        size: `${format.width}x${format.height}`,
-        imageIds,
-        prompt: posterBatchCardPrompt(card, format, imageIds),
-        scope: "poster",
-        modelId: model.id,
-        unitPrice: model.price,
-        requestId: crypto.randomUUID(),
-        context: {
-          documentId: poster.documentId,
-          formatId: format.id,
-          posterPromptOnly: true,
-          variantSlot: `b${card.id.slice(0, 6)}`,
-          batchCardId: card.id,
-          batchAngle: card.angle || ""
+      const sliceIds = posterBatchRuntime.queuedIds.splice(0, POSTER_JOBS_PER_REQUEST);
+      const requests = [];
+      const sliceCards = [];
+      let sliceCost = 0;
+
+      for (const cardId of sliceIds) {
+        const card = batch.cards.find(c => c.id === cardId);
+        if (!card) continue;
+        const format = posterFormatById(card.formatId || batch.formatId);
+        const rawIds = posterBatchCardImageIds(card);
+        const modelCap = rawIds.length > 1 ? "multiReference" : rawIds.length ? "reference" : "generate";
+        const model = modelFor("image", modelCap, poster.model).selected;
+        if (!model) {
+          card.status = "failed";
+          card.error = "未找到可用的图片模型";
+          continue;
         }
-      };
+        if (sliceCost + model.price > available()) {
+          posterBatchRuntime.queuedIds.unshift(cardId, ...sliceIds.slice(sliceIds.indexOf(cardId) + 1));
+          posterBatchRuntime.paused = true;
+          notify("积分余额不足，剩余排队任务已自动暂停。");
+          break;
+        }
+        sliceCost += model.price;
+        const imageIds = posterBatchCardImageIds(card, model);
+        requests.push({
+          label: `套图 · ${card.angle || posterFormatLabel(format)}`,
+          size: `${format.width}x${format.height}`,
+          imageIds,
+          prompt: posterBatchCardPrompt(card, format, imageIds),
+          scope: "poster",
+          modelId: model.id,
+          unitPrice: model.price,
+          requestId: crypto.randomUUID(),
+          context: {
+            documentId: poster.documentId,
+            formatId: format.id,
+            posterPromptOnly: true,
+            variantSlot: `b${card.id.slice(0, 6)}`,
+            batchCardId: card.id,
+            batchAngle: card.angle || ""
+          }
+        });
+        sliceCards.push(card);
+      }
+
+      if (!requests.length) break;
       try {
-        const result = await api("jobs", "POST", {ownerId, requests: [request]});
+        const result = await api("jobs", "POST", {ownerId, requests});
         if (identity !== posterBatchRuntime.owner || poster !== state.poster) return;
         updateWallet(result);
-        const job = result?.jobs?.[0];
-        if (job) {
+        const createdJobs = result?.jobs || [];
+        const tracked = new Map((poster.tracked || []).map(item => [item.id, item]));
+        for (let i = 0; i < createdJobs.length; i++) {
+          const job = createdJobs[i];
+          const card = sliceCards[i];
           if (!live.jobs.some(item => item.id === job.id)) live.jobs.unshift(job);
           if (!live.allJobs.some(item => item.id === job.id)) live.allJobs.unshift(job);
-          const tracked = new Map((poster.tracked || []).map(item => [item.id, item]));
           if (!tracked.has(job.id)) tracked.set(job.id, {id: job.id, ...job.context});
-          poster.tracked = [...tracked.values()];
-          if (!state.projects.includes("poster")) state.projects.push("poster");
-          card.jobId = job.id;
-          card.status = "running";
-          card.error = "";
-          dispatched++;
+          if (card) {
+            card.jobId = job.id;
+            card.status = job.status === "queued" ? "queued" : "running";
+            card.error = "";
+          }
+          totalDispatched++;
         }
+        poster.tracked = [...tracked.values()];
+        if (!state.projects.includes("poster")) state.projects.push("poster");
       } catch (error) {
-        card.status = "failed";
-        card.error = error.message || "提交任务失败";
+        for (const card of sliceCards) {
+          card.status = "failed";
+          card.error = error.message || "提交任务失败";
+        }
       }
+      save();
+      if (ui.route === "poster") render();
     }
-    save();
-    if (ui.route === "poster") render();
-    if (typeof poll === "function" && dispatched > 0) poll();
+
+    if (typeof poll === "function" && totalDispatched > 0) poll();
   } finally {
     posterBatchRuntime.dispatching = false;
   }

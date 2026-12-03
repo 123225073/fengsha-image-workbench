@@ -1517,15 +1517,23 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
             existing_summary = []
             for idx, item in enumerate(existing_cards[:30], 1):
                 if isinstance(item, dict):
-                    existing_summary.append({
+                    entry = {
                         "序号": idx,
                         "维度": commercial.text(str(item.get("angle", "")), "维度", 28, 0),
                         "标题": commercial.text(str(item.get("title", "")), "标题", 36, 0),
                         "副标题": commercial.text(str(item.get("subtitle", "")), "副标题", 64, 0),
                         "风格": str(item.get("styleKey", ""))[:20],
-                    })
+                    }
+                    if mode == "refine":
+                        entry["当前参考图序号"] = item.get("imageIndexes", [])
+                        entry["当前构图提示词"] = commercial.text(str(item.get("prompt", "")), "当前构图提示词", 400, 0)
+                    existing_summary.append(entry)
             fields = {
-                "模式": {"plan": "全新批量策划", "append": "在已有方案基础上追加新方案（绝不与已有维度/标题重复）", "refine": "按用户新指令优化或重写整组/指定提案"}[mode],
+                "模式": {
+                    "plan": "全新批量策划",
+                    "append": "在已有方案基础上追加新方案（绝不与已有维度/标题重复）",
+                    "refine": f"原地逐张优化：请严格按顺序一一对应优化「当前已有提案列表」中的这 {count} 张卡片，保留各卡片原有的核心切入点与定位，重点按「用户追问/调整指令」修改每张卡片的视觉风格、构图提示词或文案（严禁增减张数或丢弃原方案）"
+                }[mode],
                 "推广需求": brief or "请深度识别附带的产品参考图，自动策划多套高转化商业宣传海报方案",
                 "本次需要输出的方案张数": count,
                 "出图策略": commercial.POSTER_BATCH_STRATEGIES[strategy],

@@ -106,21 +106,26 @@ vm.runInContext(posterCode, box);
   assert.equal(planCalls, 2);
   assert.equal(batch.cards.length, 16);
 
-  // 4. Concurrency queue dispatches 3 at a time and queues remaining 13
+  // 4. In-place refine of 16 cards keeps all 16 cards and preserves their IDs
+  const originalIds = batch.cards.map(c => c.id);
+  batch.followUp = '全部改成2D纯色块插画风';
+  const beforeRefineCalls = planCalls;
+  await box.posterBatchPlan('refine');
+  assert.equal(planCalls - beforeRefineCalls, 3); // 6 + 6 + 4
+  assert.equal(batch.cards.length, 16);
+  assert.deepEqual(batch.cards.map(c => c.id), originalIds);
+
+  // 5. Submitting 16 cards sends chunks of 12 + 4 directly to backend concurrency queue
   box.posterBatchStartQueue();
   await new Promise(r => setTimeout(r, 30));
-  assert.equal(dispatchedRequests.length, 3);
-  assert.equal(vm.runInContext('posterBatchRuntime.queuedIds.length', box), 13);
+  assert.equal(dispatchedRequests.length, 16);
+  assert.equal(vm.runInContext('posterBatchRuntime.queuedIds.length', box), 0);
 
-  // 5. Completing 2 jobs automatically dispatches 2 more from the queue
+  // 6. Syncing completed jobs updates cards in place
   box.live.allJobs[0].status = 'succeeded';
   box.live.allJobs[0].assetId = 'gen-1';
-  box.live.allJobs[1].status = 'succeeded';
-  box.live.allJobs[1].assetId = 'img-2';
   box.syncPosterBatchQueue(box.live.allJobs);
-  await new Promise(r => setTimeout(r, 30));
-  assert.equal(dispatchedRequests.length, 5);
-  assert.equal(vm.runInContext('posterBatchRuntime.queuedIds.length', box), 11);
+  assert.ok(batch.cards.some(c => c.assetId === 'gen-1'));
 
   // 6. Incremental streaming JSON parser extracts summary and completed cards mid-stream
   const partialJson = '{"summary":"识别到6张篮球小程序截图","cards":[{"angle":"场景大片","title":"来佛山组一局","subtitle":"一键约球","prompt":"夜景球场"},{"angle":"多屏展示","title":"缺人找球友';
