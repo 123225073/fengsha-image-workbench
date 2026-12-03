@@ -3382,6 +3382,19 @@ const actions = {
     render();
     updatePosterPreview();
   },
+  "poster-badge-ratio": value => {
+    const r = posterBadgeRatios.find(item => item.id === value);
+    if (!r) return;
+    posterBadgeState().ratio = r.id;
+    save();
+    render();
+  },
+  "poster-badge-pin-toggle": () => {
+    const badge = posterBadgeState();
+    badge.pinPosition = !badge.pinPosition;
+    save();
+    render();
+  },
   "poster-batch-strategy": value => {
     const batch = posterBatchState();
     batch.strategy = value;
@@ -4613,7 +4626,7 @@ content.addEventListener("load", event => updateEditDimensions(event.target), tr
 
 content.addEventListener("dragover", event => {
   const zone = event.target.closest("[data-drop-target]");
-  const studioAsset = ["generation-reference", "image", "reference", "poster-refs", "poster-product", "poster-reference"].includes(zone?.dataset.dropTarget) &&
+  const studioAsset = ["generation-reference", "image", "reference", "poster-refs", "poster-product", "poster-reference", "poster-badge"].includes(zone?.dataset.dropTarget) &&
     event.dataTransfer.types.includes(studioAssetDragType);
   if (!zone || (!studioAsset && !event.dataTransfer.types.includes("Files"))) return;
   event.preventDefault();
@@ -4636,6 +4649,17 @@ content.addEventListener("drop", event => {
     if (zone.dataset.dropTarget === "image") return actions["edit-pick-asset"](asset);
     if (["poster-refs", "poster-product", "poster-reference"].includes(zone.dataset.dropTarget)) {
       return addPosterRefAsset(asset);
+    }
+    if (zone.dataset.dropTarget === "poster-badge") {
+      const file = ui.files.find(item => item.id === asset && item.mime?.startsWith("image/"));
+      if (file) {
+        assignFile("poster-badge", uploadDescriptor(file));
+        save();
+        render();
+        updatePosterPreview();
+        notify(`已将「${file.name}」设为二维码/品牌角标。`);
+      }
+      return;
     }
     if (zone.dataset.dropTarget === "reference") {
       const file = ui.files.find(item => item.id === asset && item.mime.startsWith("image/"));

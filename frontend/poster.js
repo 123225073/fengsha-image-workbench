@@ -36,6 +36,13 @@ const posterBadgeStyles = [
   {id: "light", label: "浅色圆角卡片"},
   {id: "dark", label: "深色磨砂卡片"}
 ];
+const posterBadgeRatios = [
+  {id: "3:4", label: "3:4", w: 3, h: 4, formatId: "feed"},
+  {id: "9:16", label: "9:16", w: 9, h: 16, formatId: "story"},
+  {id: "1:1", label: "1:1", w: 1, h: 1, formatId: "square"},
+  {id: "4:3", label: "4:3", w: 4, h: 3, formatId: "landscape"},
+  {id: "16:9", label: "16:9", w: 16, h: 9, formatId: "wide"}
+];
 const posterBatchStrategies = [
   {id: "explore", name: "AI 智能多维探索", desc: "自动拆解不同营销视角、构图与画风，适合发散比稿"},
   {id: "styles", name: "同文案 · 多风格", desc: "核心文案一致，一次性对比多种商业视觉风格"},
@@ -1635,7 +1642,7 @@ function posterDocIds() {
 
 function posterBadgeState(poster = state.poster) {
   if (!poster.badge || typeof poster.badge !== "object") {
-    poster.badge = {mode: "overlay", x: 0.76, y: 0.89, scale: 0.34, style: "blend"};
+    poster.badge = {mode: "overlay", x: 0.76, y: 0.89, scale: 0.34, style: "blend", ratio: "3:4", pinPosition: false};
   }
   const b = poster.badge;
   if (!["overlay", "ai_fuse"].includes(b.mode)) b.mode = "overlay";
@@ -1643,6 +1650,8 @@ function posterBadgeState(poster = state.poster) {
   if (!Number.isFinite(Number(b.y))) b.y = 0.89;
   if (!Number.isFinite(Number(b.scale))) b.scale = 0.34;
   if (!posterBadgeStyles.some(s => s.id === b.style)) b.style = "blend";
+  if (!posterBadgeRatios.some(r => r.id === b.ratio)) b.ratio = "3:4";
+  if (typeof b.pinPosition !== "boolean") b.pinPosition = false;
   return b;
 }
 
@@ -1652,22 +1661,48 @@ function posterBadgeZoneDesc(badge) {
   const w = Math.round((badge.scale ?? 0.34) * 100);
   const horiz = x < 35 ? "左侧" : x > 65 ? "右侧" : "水平居中";
   const vert = y < 35 ? "上部" : y > 65 ? "底部" : "中部";
-  return `${vert}${horiz}（中心约 X:${x}% Y:${y}%，宽度约 ${w}%）`;
+  return `${vert}${horiz}（画幅 ${badge.ratio || "3:4"}，中心约 X:${x}% Y:${y}%，宽度约 ${w}%）`;
 }
 
 function posterBadgeSection(poster = state.poster) {
   const badge = posterBadgeState(poster);
   const file = ui.file["poster-badge"];
   const isOverlay = badge.mode === "overlay";
+  const showPlacer = isOverlay || badge.pinPosition;
+  const ratioObj = posterBadgeRatios.find(r => r.id === badge.ratio) || posterBadgeRatios[0];
   const xPct = Math.round(badge.x * 100);
   const yPct = Math.round(badge.y * 100);
   const wPct = Math.round(badge.scale * 100);
   const sampleResults = posterResults().filter(item => item.asset);
   const bgUrl = sampleResults[0]?.asset?.url || "";
 
-  return `<div class="poster-badge-card">
+  const placerMarkup = `
+    <div class="poster-badge-ratios">
+      <span class="meta">画幅比例</span>
+      <div class="row poster-badge-style-pills">
+        ${posterBadgeRatios.map(r => `<button type="button" class="poster-badge-preset-btn${badge.ratio === r.id ? " is-active" : ""}" data-action="poster-badge-ratio" data-value="${r.id}">${r.label}</button>`).join("")}
+      </div>
+    </div>
+    <div class="poster-badge-presets">
+      <span class="meta">快捷定位</span>
+      ${posterBadgePresets.map(p => `<button type="button" class="poster-badge-preset-btn" data-action="poster-badge-preset" data-value="${p.id}">${p.label}</button>`).join("")}
+    </div>
+    <div class="poster-badge-placer-wrap">
+      <div class="poster-badge-placer${ratioObj.w > ratioObj.h ? " is-wide" : ""}" data-badge-placer style="aspect-ratio:${ratioObj.w} / ${ratioObj.h};${bgUrl ? `background-image:url('${esc(bgUrl)}')` : ""}">
+        <div class="poster-badge-draggable" data-badge-drag style="left:${xPct}%;top:${yPct}%;width:${wPct}%">
+          <img src="${esc(file?.url || "")}" alt="" draggable="false">
+          <span class="poster-badge-resize" data-badge-resize title="拖动调整大小"></span>
+        </div>
+      </div>
+      <div class="poster-badge-readout">
+        <span>拖动定位 · 拖右下角改大小</span>
+        <b data-badge-coords>X ${xPct}% · Y ${yPct}% · 宽 ${wPct}%</b>
+      </div>
+    </div>`;
+
+  return `<div class="poster-badge-card" tabindex="0" data-drop-target="poster-badge" aria-label="二维码或品牌角标上传区，支持点击、拖入或 Ctrl+V 粘贴">
     <div class="poster-badge-head">
-      <strong>二维码 / 品牌角标 <small class="meta">选填 · 全套绑定</small></strong>
+      <strong>二维码 / 品牌角标 <small class="meta">支持拖入或粘贴</small></strong>
       <div class="row">
         ${file ? `<button type="button" class="btn btn-ghost poster-ref-clear" data-action="detach-file" data-value="poster-badge">移除</button>` : ""}
         ${button(file ? "更换" : "+ 上传角标", "file", "poster-badge", "secondary", `aria-label="上传二维码或品牌角标图片"`)}
@@ -1686,22 +1721,7 @@ function posterBadgeSection(poster = state.poster) {
       </div>
       ${isOverlay ? `
         <div class="poster-badge-overlay-config">
-          <div class="poster-badge-presets">
-            <span class="meta">快捷定位</span>
-            ${posterBadgePresets.map(p => `<button type="button" class="poster-badge-preset-btn" data-action="poster-badge-preset" data-value="${p.id}">${p.label}</button>`).join("")}
-          </div>
-          <div class="poster-badge-placer-wrap">
-            <div class="poster-badge-placer" data-badge-placer style="${bgUrl ? `background-image:url('${esc(bgUrl)}')` : ""}">
-              <div class="poster-badge-draggable" data-badge-drag style="left:${xPct}%;top:${yPct}%;width:${wPct}%">
-                <img src="${esc(file.url)}" alt="" draggable="false">
-                <span class="poster-badge-resize" data-badge-resize title="拖动调整大小"></span>
-              </div>
-            </div>
-            <div class="poster-badge-readout">
-              <span>拖动角标定位 · 拖右下角改大小</span>
-              <b data-badge-coords>X ${xPct}% · Y ${yPct}% · 宽 ${wPct}%</b>
-            </div>
-          </div>
+          ${placerMarkup}
           <div class="poster-badge-styles">
             <span class="meta">融合样式</span>
             <div class="row poster-badge-style-pills">
@@ -1710,12 +1730,19 @@ function posterBadgeSection(poster = state.poster) {
           </div>
         </div>
       ` : `
-        <div class="poster-badge-ai-preview">
-          <img src="${esc(file.url)}" alt="">
-          <p class="meta">已启用 <b>AI 智能融合重绘</b>：策划与生图时会自动带入此角标，让文字、底色与光影自然融入每张新海报（无需手动指定贴片坐标）。</p>
+        <div class="poster-badge-overlay-config">
+          <div class="poster-badge-ai-preview">
+            <img src="${esc(file.url)}" alt="">
+            <p class="meta">已启用 <b>AI 智能融合重绘</b>：自动将角标配色、字体与光影融入每张海报。</p>
+          </div>
+          <label class="poster-badge-pin-toggle">
+            <input type="checkbox" data-action="poster-badge-pin-toggle" ${badge.pinPosition ? "checked" : ""}>
+            <span>指定 AI 融合后的固定位置（不勾选则由 AI 自由构图）</span>
+          </label>
+          ${showPlacer ? placerMarkup : ""}
         </div>
       `}
-    ` : `<p class="meta poster-ref-hint">上传小程序码、二维码或品牌角标后，可选<b>「AI 智能融合重绘」</b>或<b>「原图精准贴片（100% 可扫码 + 自由拖动定位）」</b>。</p>`}
+    ` : `<p class="meta poster-ref-hint">拖入图片、选中此区按 <b>Ctrl+V 粘贴</b>或点击上传小程序码/角标，可选<b>「AI 智能融合重绘」</b>或<b>「原图精准贴片」</b>。</p>`}
   </div>`;
 }
 
@@ -2064,7 +2091,8 @@ function posterBatchCardPrompt(card, format, imageIds) {
   const badge = posterBadgeState();
   if (badgeFile?.id) {
     if (badge.mode === "ai_fuse") {
-      parts.push("【品牌角标 / 二维码融合要求】已附带二维码/品牌角标素材，请将其自然融入海报构图与配色体系中：保留核心二维码/标志识别特征，同时调整周边卡片底色、文字风格与光影氛围，使其与新海报高度协调统一。");
+      const pinNote = badge.pinPosition ? `请务必将其固定放置在海报的${posterBadgeZoneDesc(badge)}，不要随意挪动位置；` : "";
+      parts.push(`【品牌角标 / 二维码融合要求】已附带二维码/品牌角标素材，${pinNote}请将其自然融入海报构图与配色体系中：保留核心二维码/标志识别特征，同时调整周边卡片底色、文字风格与光影氛围，使其与新海报高度协调统一。`);
     } else if (badge.mode === "overlay") {
       parts.push(`【贴片区域光影协调】后续会在海报${posterBadgeZoneDesc(badge)}无损叠加真实可扫码角标。请不要自己绘制假二维码，而是让该区域附近的背景色彩、光影与留白层次自然柔和过渡（避开人物面部与核心大标题），使贴片叠上去后自然融合，绝不留生硬大白框。`);
     }
@@ -2192,7 +2220,7 @@ async function posterBatchPlan(mode = "plan", targetCardId = null) {
           docIds,
           badgeMode: badgeFile?.id ? badge.mode : "none",
           badgeAssetId: badgeFile?.id && badge.mode === "ai_fuse" ? badgeFile.id : "",
-          badgeZone: badgeFile?.id && badge.mode === "overlay" ? posterBadgeZoneDesc(badge) : "",
+          badgeZone: badgeFile?.id && (badge.mode === "overlay" || (badge.mode === "ai_fuse" && badge.pinPosition)) ? posterBadgeZoneDesc(badge) : "",
           productId: ui.file["poster-product"]?.id || null,
           existingCards: slice.map(c => ({
             angle: c.angle, title: c.title, subtitle: c.subtitle,
@@ -2288,7 +2316,7 @@ async function posterBatchPlan(mode = "plan", targetCardId = null) {
         docIds,
         badgeMode: badgeFile?.id ? badge.mode : "none",
         badgeAssetId: badgeFile?.id && badge.mode === "ai_fuse" ? badgeFile.id : "",
-        badgeZone: badgeFile?.id && badge.mode === "overlay" ? posterBadgeZoneDesc(badge) : "",
+        badgeZone: badgeFile?.id && (badge.mode === "overlay" || (badge.mode === "ai_fuse" && badge.pinPosition)) ? posterBadgeZoneDesc(badge) : "",
         productId: ui.file["poster-product"]?.id || null,
         existingCards: existingForPrompt()
       };

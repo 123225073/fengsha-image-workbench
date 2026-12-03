@@ -1571,7 +1571,11 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
             if docs:
                 fields["参考资料与官方规范文档"] = docs
             if badge_mode == "ai_fuse":
-                fields["二维码/品牌角标处理方式"] = "AI 智能融合重绘：请将附带的品牌角标/二维码素材自然融入每张海报的构图与配色体系中，保留其核心识别特征，并让周边搜索框文字、配色、光影与新海报视觉高度统一，不要生硬贴图。"
+                zone_hint = f"请务必将其固定放置在海报的{badge_zone}，不要随意挪动位置；" if badge_zone else "请根据每张海报构图自动安排最和谐的角落位置；"
+                fields["二维码/品牌角标处理方式"] = (
+                    f"AI 智能融合重绘：{zone_hint}请将附带的品牌角标/二维码素材自然融入每张海报的构图与配色体系中，"
+                    "保留其核心识别特征，并让周边搜索框文字、配色、光影与新海报视觉高度统一，不要生硬贴图。"
+                )
             elif badge_mode == "overlay":
                 fields["二维码/品牌角标处理方式"] = (
                     f"后期原图无损融合贴片（位置：{badge_zone or '右下角'}）：请不要在海报中自行绘制假二维码或假小程序码；"
