@@ -1286,16 +1286,16 @@ def poster_document_context(db, assets_dir, owner, body):
     budget = 6000
     for identifier in doc_ids:
         asset = owned_asset(db, owner, identifier, image_only=False)
-        file_path = assets_dir / asset["path"]
+        file_path = assets_dir / asset["id"]
         if not file_path.is_file():
             continue
         try:
-            sources = ppt_documents.extract_document(asset["name"], file_path.read_bytes())
+            content = ppt_documents.extract_document(asset["name"], file_path.read_bytes())
         except ppt_documents.DocumentError as error:
             raise CommercialError(400, str(error)) from error
-        merged = "\n".join(item.get("text", "") for item in sources if item.get("text")).strip()
+        merged = (content if isinstance(content, str) else "").strip()
         if not merged:
-            merged = f"（文档「{asset['name']}」主要为视觉示例页面，共 {len(sources)} 节）"
+            merged = f"（文档「{asset['name']}」主要为视觉示例页面，未包含可提取的纯文本）"
         excerpt = merged[:max(400, budget // max(1, len(doc_ids)))]
         extracted.append({"文件名": asset["name"], "内容摘要": excerpt})
     return extracted

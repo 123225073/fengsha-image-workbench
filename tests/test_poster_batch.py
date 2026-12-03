@@ -1,10 +1,28 @@
+import sqlite3
+import tempfile
 import unittest
+from pathlib import Path
 import commercial_projects as projects
 import commercial_workspace as commercial
 import workspace_server as server
 
 
 class PosterBatchBackendTests(unittest.TestCase):
+    def test_poster_document_context_reads_asset_by_id_and_extracts_text(self):
+        db = sqlite3.connect(":memory:")
+        db.row_factory = sqlite3.Row
+        db.executescript("""
+            CREATE TABLE assets (id TEXT PRIMARY KEY, user_id INTEGER, name TEXT, mime TEXT, size INTEGER, created INTEGER);
+            CREATE TABLE asset_details (asset_id TEXT PRIMARY KEY, trashed INTEGER DEFAULT 0, kind TEXT DEFAULT 'upload');
+            INSERT INTO assets VALUES ('doc123', 1, 'guide.txt', 'text/plain', 30, 1);
+        """)
+        with tempfile.TemporaryDirectory() as tmp:
+            assets_dir = Path(tmp)
+            (assets_dir / "doc123").write_text("微信小程序推广规范：使用绿色标准版搜一搜卡片", encoding="utf-8")
+            docs = commercial.poster_document_context(db, assets_dir, 1, {"docIds": ["doc123"]})
+            self.assertEqual(len(docs), 1)
+            self.assertEqual(docs[0]["文件名"], "guide.txt")
+            self.assertIn("微信小程序推广规范", docs[0]["内容摘要"])
     def test_detect_image_mime_handles_mismatched_and_svg_gif(self):
         self.assertEqual(server.detect_image_mime(b"\x89PNG\r\n\x1a\nrest"), "image/png")
         self.assertEqual(server.detect_image_mime(b"\xff\xd8\xff\xe0rest"), "image/jpeg")
