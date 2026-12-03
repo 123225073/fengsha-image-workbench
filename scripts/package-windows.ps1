@@ -53,7 +53,7 @@ foreach ($item in Get-ChildItem -LiteralPath $packageRoot -File -Filter 'commerc
 Add-PackageTree (Join-Path $packageRoot 'frontend') @('.html', '.js', '.css', '.json', '.png', '.jpg', '.jpeg', '.webp', '.svg', '.ico', '.woff2')
 Add-PackageTree (Join-Path $packageRoot 'docs') @('.md')
 foreach ($item in Get-ChildItem -LiteralPath (Join-Path $packageRoot 'tests') -File) {
-    if ($item.Name -like 'test_*.py' -or $item.Name -like 'frontend_*.cjs') { Add-PackageFile $item.FullName }
+    if ($item.Name -like 'test_*.py' -or $item.Name -like 'frontend_*.cjs' -or $item.Name -eq 'browser_creative_labs.cjs') { Add-PackageFile $item.FullName }
 }
 $sources = @($files | Sort-Object FullName -Unique)
 $relativeNames = @($sources | ForEach-Object { $_.FullName.Substring($packageRoot.Length + 1).Replace('\', '/') })

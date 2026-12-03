@@ -3,7 +3,25 @@
    ========================================================================== */
 
 .labs-page {
-  gap: 18px;
+  gap: 14px;
+  min-width: 0;
+  max-width: 100%;
+  grid-template-columns: minmax(0, 1fr);
+  padding-bottom: 88px;
+}
+
+.labs-stage-host,
+.labs-workspace,
+.labs-page .stack,
+.labs-workspace .stack {
+  min-width: 0;
+  max-width: 100%;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.labs-page *,
+.labs-workspace * {
+  box-sizing: border-box;
 }
 
 .labs-hero {
@@ -183,28 +201,55 @@
 
 /* 通用工作区 */
 .labs-workspace {
-  padding: 20px;
+  padding: 16px 18px;
+  width: 100%;
+  overflow-x: clip;
 }
 
 .labs-workspace h2 {
   margin: 0 0 4px;
-  font-size: 20px;
+  font-size: 19px;
 }
 
 .labs-split-layout {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 365px;
-  gap: 20px;
+  grid-template-columns: minmax(0, 1fr) minmax(290px, 340px);
+  gap: 16px;
   align-items: start;
+  width: 100%;
+  min-width: 0;
+}
+
+.labs-split-layout > * {
+  min-width: 0;
+  max-width: 100%;
+}
+
+@media (min-width: 1081px) {
+  .labs-split-layout > :first-child {
+    position: sticky;
+    top: 12px;
+    align-self: start;
+  }
+}
+
+@media (max-width: 1080px) {
+  .labs-split-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 .labs-canvas-stage {
   position: relative;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   place-items: center;
-  min-height: 520px;
-  padding: 18px;
-  border-radius: 16px;
+  min-height: 420px;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  padding: 14px;
+  border-radius: 14px;
   border: 1px solid var(--border);
   background: radial-gradient(ellipse 65% 55% at 50% 30%, rgba(108, 232, 198, 0.10), transparent 65%), #070c0f;
   overflow: hidden;

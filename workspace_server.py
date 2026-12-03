@@ -1,6 +1,7 @@
 """Loopback HTTP service for the Fengsha workspace."""
 
 import base64
+import gzip
 import hashlib
 import hmac
 import json
@@ -13,12 +14,14 @@ import sys
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlsplit
+from urllib.request import Request as UrlRequest, urlopen as url_open
 
 from PIL import Image, ImageOps
 
@@ -86,7 +89,11 @@ FRONTEND = {
     "/frontend/studio-3d.js": (ROOT / "frontend" / "studio-3d.js", "text/javascript; charset=utf-8"),
     "/frontend/mockup-3d-engine.js": (ROOT / "frontend" / "mockup-3d-engine.js", "text/javascript; charset=utf-8"),
     "/frontend/creative-labs.css": (ROOT / "frontend" / "creative-labs.css", "text/css; charset=utf-8"),
+    "/frontend/creative-labs-ext.css": (ROOT / "frontend" / "creative-labs-ext.css", "text/css; charset=utf-8"),
     "/frontend/creative-labs.js": (ROOT / "frontend" / "creative-labs.js", "text/javascript; charset=utf-8"),
+    "/frontend/creative-labs-time.js": (ROOT / "frontend" / "creative-labs-time.js", "text/javascript; charset=utf-8"),
+    "/frontend/creative-labs-visual.js": (ROOT / "frontend" / "creative-labs-visual.js", "text/javascript; charset=utf-8"),
+    "/frontend/creative-labs-canvas.js": (ROOT / "frontend" / "creative-labs-canvas.js", "text/javascript; charset=utf-8"),
     "/frontend/projects.js": (ROOT / "frontend" / "projects.js", "text/javascript; charset=utf-8"),
     "/frontend/auth.css": (ROOT / "frontend" / "auth.css", "text/css; charset=utf-8"),
     "/frontend/auth-prism.webp": (ROOT / "frontend" / "auth-prism.webp", "image/webp"),
@@ -416,8 +423,59 @@ def update_workspace(db, user, payload):
 
 
 def check_submission_owner(body, user_id):
-    if "ownerId" in body and body["ownerId"] != user_id:
+    if "ownerId" in body and str(body["ownerId"]) != str(user_id):
         raise ApiError(409, "浏览器已切换账号，本次任务未提交。请重新登录原账号。")
+
+
+def labs_count(value, allowed):
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,2}", value):
+        value = int(value)
+    if type(value) is not int or value not in allowed:
+        raise ApiError(400, "所选策划数量无效。")
+    return value
+
+
+LAB_PLAN_LABELS = {
+    "sticker": "表情包 Skill 策划", "storyboard": "电影分镜 AI 拆解", "explode": "爆炸拆解识图 AI 策划",
+    "infographic": "顶级信息图 AI 联网架构", "era-morph": "年代变迁时间轴 AI 策划",
+    "qr-prompt": "艺术二维码提示词优化", "prompt-polish": "创意玩法提示词优化", "diorama-research": "城市微缩地标联网考据",
+}
+
+
+def accepts_gzip(value):
+    qualities = {}
+    for item in value.lower().split(","):
+        name, _, parameter = item.strip().partition(";")
+        if name.strip() not in ("gzip", "*", "identity"):
+            continue
+        quality = 1.0
+        if parameter:
+            match = re.fullmatch(r"\s*q\s*=\s*(0(?:\.\d{0,3})?|1(?:\.0{0,3})?)\s*", parameter)
+            quality = float(match[1]) if match else 0.0
+        qualities[name.strip()] = quality
+    gzip_quality = qualities.get("gzip", qualities.get("*", 0.0))
+    return gzip_quality > 0 and gzip_quality >= qualities.get("identity", 0.0)
+
+
+WEATHER_SLOTS = threading.BoundedSemaphore(4)
+MAX_WEATHER_BYTES = 256 * 1024
+
+
+def weather_json(url, deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("天气查询已超时。")
+    request = UrlRequest(url, headers={"User-Agent": "FengshaWorkbench/1.6"})
+    with url_open(request, timeout=min(3.0, remaining)) as response:
+        data = bytearray()
+        while time.monotonic() < deadline:
+            chunk = response.read1(min(16384, MAX_WEATHER_BYTES + 1 - len(data)))
+            if not chunk:
+                return json.loads(data)
+            data.extend(chunk)
+            if len(data) > MAX_WEATHER_BYTES:
+                raise ValueError("天气数据过大。")
+        raise TimeoutError("天气查询已超时。")
 
 
 def image_signature(data, mime):
@@ -430,7 +488,7 @@ def image_signature(data, mime):
 
 
 class WorkspaceHandler(BaseHTTPRequestHandler):
-    server_version = "FengshaWorkspace/1.5.2"
+    server_version = "FengshaWorkspace/1.6.0"
 
     def do_GET(self):
         self.dispatch("GET")
@@ -462,7 +520,7 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
             if method == "GET" and path == "/frontend/ppt-reference-catalog.js":
                 self.send_public_asset(CATALOG_SCRIPT, "text/javascript; charset=utf-8")
                 return
-            network_route = path in {"/api/prompts/suggest", "/api/poster/advisor", "/api/poster/ideate", "/api/labs/plan", "/api/ppt/outline", "/api/ppt/discuss",
+            network_route = path in {"/api/prompts/suggest", "/api/poster/advisor", "/api/poster/ideate", "/api/poster/plan-batch", "/api/labs/plan", "/api/ppt/outline", "/api/ppt/discuss",
                                      "/api/ppt/refine-page", "/api/ppt/revise-slide", "/api/admin/connections/discover",
                                      "/api/image-tools/extract_image_text/execute", "/api/animations/compose",
                                      "/api/ppt/verify-text"} or bool(
@@ -525,21 +583,32 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
         validators = {tag.strip().removeprefix("W/") for tag in self.headers.get("If-None-Match", "").split(",")}
         if etag in validators or "*" in validators:
             self.send_response(304)
-            self.send_header("ETag", etag)
+            self.send_header("ETag", "W/" + etag)
+            self.send_header("Vary", "Accept-Encoding")
             self.send_header("Cache-Control", "no-cache")
             self.end_headers()
             return
-        self.send_bytes(200, data, mime, {"ETag": etag}, cache_control="no-cache")
+        self.send_bytes(200, data, mime, {"ETag": "W/" + etag, "Vary": "Accept-Encoding"}, cache_control="no-cache")
 
     def send_bytes(self, status, data, mime, extra=None, *, cache_control="no-store"):
+        headers = dict(extra or {})
+        compressible = (
+            len(data) >= 1024
+            and any(mime.startswith(p) for p in ("text/", "application/json", "application/javascript"))
+            and "Content-Encoding" not in headers
+        )
+        if compressible:
+            headers["Vary"] = "Accept-Encoding"
+            if accepts_gzip(self.headers.get("Accept-Encoding", "")):
+                data = gzip.compress(data, compresslevel=5, mtime=0)
+                headers["Content-Encoding"] = "gzip"
         self.send_response(status)
         self.send_header("Content-Type", mime)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Cache-Control", cache_control)
-        if extra:
-            for key, value in extra.items():
-                self.send_header(key, value)
+        for key, value in headers.items():
+            self.send_header(key, value)
         if hasattr(self, "out_cookie"):
             self.send_header("Set-Cookie", self.out_cookie)
         self.end_headers()
@@ -616,6 +685,165 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
         self.session_cookie(db, user["id"])
         return self.session_data(db, user)
 
+    def handle_labs_weather(self):
+        deadline = time.monotonic() + 9.0
+        qs = parse_qs(urlsplit(self.path).query)
+        province = str(qs.get("province", [""])[0]).strip()[:40]
+        city = str(qs.get("city", [""])[0]).strip()[:60]
+        district = str(qs.get("district", [""])[0]).strip()[:40]
+        query_raw = str(qs.get("query", [""])[0]).strip()[:80]
+        display_name = district or city or province or query_raw
+        if not display_name:
+            raise ApiError(400, "请选择或输入地区名称。")
+        wmo_map = {
+            0: ("晴空万里", "sunny"), 1: ("晴间少云", "sunny"), 2: ("多云微风", "cloudy"),
+            3: ("阴云密布", "cloudy"), 45: ("轻雾朦胧", "fog"), 48: ("霜雾弥漫", "fog"),
+            51: ("细雨绵绵", "rain"), 53: ("小雨淅沥", "rain"), 55: ("阵雨微凉", "rain"),
+            61: ("小雨", "rain"), 63: ("中雨", "rain"), 65: ("倾盆暴雨", "rain"),
+            71: ("小雪纷飞", "snow"), 73: ("中雪皑皑", "snow"), 75: ("鹅毛大雪", "snow"),
+            80: ("阵雨", "rain"), 81: ("强阵雨", "rain"), 82: ("雷暴暴雨", "rain"),
+            95: ("雷阵雨", "rain"), 96: ("强雷暴", "rain"), 99: ("雷暴冰雹", "rain"),
+        }
+        def _norm_area(s):
+            return re.sub(r"(?:省|市|区|县|特别行政区|自治区|自治州|壮族|回族|维吾尔)$", "", str(s or "").strip())
+
+        def _pick_best_geo(results, prov, cty, dist):
+            if not results:
+                return None
+            p_key, c_key, d_key = _norm_area(prov), _norm_area(cty), _norm_area(dist)
+            best, best_score = results[0], -1
+            for item in results:
+                hay = " ".join(str(item.get(k) or "") for k in ("name", "admin1", "admin2", "admin3", "country"))
+                score = 0
+                if d_key and d_key in hay:
+                    score += 5
+                if c_key and c_key in hay:
+                    score += 4
+                if p_key and p_key in hay:
+                    score += 3
+                if str(item.get("country_code") or "").upper() in ("CN", "HK", "MO", "TW") and (p_key or c_key or d_key):
+                    score += 2
+                if score > best_score:
+                    best_score, best = score, item
+            return best
+
+        search_candidates = []
+        for cand in (district, _norm_area(district), city, _norm_area(city), query_raw, province):
+            cand = str(cand or "").strip()
+            if cand and cand not in search_candidates:
+                search_candidates.append(cand)
+        loc = None
+        for cand in search_candidates:
+            try:
+                geo_url = f"https://geocoding-api.open-meteo.com/v1/search?name={quote(cand)}&count=8&language=zh&format=json"
+                geo = weather_json(geo_url, deadline)
+                hits = geo.get("results") or []
+                if hits:
+                    loc = _pick_best_geo(hits, province, city, district)
+                    if loc:
+                        break
+            except Exception:
+                continue
+
+        if loc:
+            try:
+                lat, lon = loc["latitude"], loc["longitude"]
+                wx_url = (
+                    f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}"
+                    "&current=temperature_2m,apparent_temperature,relative_humidity_2m,wind_speed_10m,weather_code,is_day"
+                    "&timezone=auto"
+                )
+                wx = weather_json(wx_url, deadline)
+                cur = wx["current"]
+                code = int(cur["weather_code"])
+                label, weather_key = wmo_map.get(code, ("晴间多云", "sunny"))
+                temp = round(float(cur["temperature_2m"]))
+                feels = round(float(cur.get("apparent_temperature", temp)))
+                humidity = int(round(float(cur.get("relative_humidity_2m", 55))))
+                wind_kmh = round(float(cur.get("wind_speed_10m", 8)), 1)
+                is_day = bool(cur.get("is_day", 1))
+                obs_time = str(cur.get("time") or "").replace("T", " ")
+                parts_lbl = []
+                for x in (province, city, district):
+                    if x and x not in parts_lbl:
+                        parts_lbl.append(x)
+                full_label = " · ".join(parts_lbl) or str(loc.get("name") or display_name)
+                return {
+                    "city": display_name,
+                    "resolvedName": str(loc.get("name") or display_name),
+                    "fullLabel": full_label,
+                    "country": str(loc.get("country") or ""),
+                    "latitude": round(float(lat), 3),
+                    "longitude": round(float(lon), 3),
+                    "temperature": temp,
+                    "feelsLike": feels,
+                    "humidity": humidity,
+                    "windKmh": wind_kmh,
+                    "condition": label,
+                    "weatherKey": weather_key,
+                    "timeOfDay": "day" if is_day else "night",
+                    "observedAt": obs_time,
+                    "source": "Open-Meteo 实时气象",
+                    "landmarks": f"{display_name}标志性地标建筑群、街区风貌与人文景观",
+                    "live": True,
+                }
+            except Exception:
+                pass
+
+        wttr_target = (f"{district} {city}".strip() or city or query_raw or province)
+        try:
+            wttr_url = f"https://wttr.in/{quote(wttr_target)}?format=j1&lang=zh"
+            wj = weather_json(wttr_url, deadline)
+            cc = (wj.get("current_condition") or [None])[0]
+            if cc:
+                temp = round(float(cc["temp_C"]))
+                feels = round(float(cc.get("FeelsLikeC", temp)))
+                humidity = int(cc.get("humidity", 55) or 55)
+                wind_kmh = round(float(cc.get("windspeedKmph", 8)), 1)
+                zh_desc = ((cc.get("lang_zh") or [{}])[0].get("value") or (cc.get("weatherDesc") or [{}])[0].get("value") or "晴间多云").strip()
+                wkey = "snow" if any(k in zh_desc for k in ("雪", "冰")) else ("rain" if any(k in zh_desc for k in ("雨", "雷", "阵")) else ("fog" if any(k in zh_desc for k in ("雾", "霾")) else ("cloudy" if any(k in zh_desc for k in ("云", "阴")) else "sunny")))
+                parts_lbl = []
+                for x in (province, city, district):
+                    if x and x not in parts_lbl:
+                        parts_lbl.append(x)
+                return {
+                    "city": display_name,
+                    "resolvedName": display_name,
+                    "fullLabel": " · ".join(parts_lbl) or display_name,
+                    "country": "",
+                    "temperature": temp,
+                    "feelsLike": feels,
+                    "humidity": humidity,
+                    "windKmh": wind_kmh,
+                    "condition": zh_desc,
+                    "weatherKey": wkey,
+                    "timeOfDay": "day",
+                    "observedAt": str(cc.get("localObsDateTime") or ""),
+                    "source": "wttr.in 实时气象",
+                    "landmarks": f"{display_name}标志性地标建筑与经典风貌",
+                    "live": True,
+                }
+        except Exception:
+            pass
+
+        return {
+            "city": display_name,
+            "resolvedName": display_name,
+            "fullLabel": " · ".join([x for x in (province, city, district) if x]) or display_name,
+            "country": "",
+            "temperature": 18,
+            "feelsLike": 18,
+            "humidity": 55,
+            "windKmh": 8.0,
+            "condition": "实时气象暂不可达（离线参考）",
+            "weatherKey": "sunny",
+            "timeOfDay": "day",
+            "observedAt": "",
+            "source": "离线参考",
+            "landmarks": f"{display_name}标志性地标建筑与经典风貌",
+            "live": False,
+        }
+
     def route(self, db, method, path):
         if method == "GET" and path == "/api/health":
             return {"service": "fengsha-workspace", "mode": "commercial-local", "avatarUpload": True,
@@ -626,6 +854,13 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
                     "creativeSkills": ecommerce.catalog()}
         if method == "GET" and path == "/api/templates":
             return projects.route(db, method, path, None)
+        if method == "GET" and path == "/api/labs/weather":
+            if not WEATHER_SLOTS.acquire(blocking=False):
+                raise ApiError(503, "天气查询繁忙，请稍后刷新。")
+            try:
+                return self.handle_labs_weather()
+            finally:
+                WEATHER_SLOTS.release()
         user = self.current_user(db)
         if method == "GET" and path == "/api/session":
             return self.session_data(db, user)
@@ -811,25 +1046,61 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
                 return result
         if method == "POST" and path == "/api/labs/plan":
             body = self.json_body(2 * 1024 * 1024)
+            check_submission_owner(body, user_id)
             mode = body.get("mode")
-            if mode not in ("sticker", "storyboard"):
+            if not isinstance(mode, str) or mode not in LAB_PLAN_LABELS:
                 raise ApiError(400, "创意策划模式无效。")
-            prompt_text = commercial.text(body.get("message", ""), "策划需求", 4000)
+            timelapse = mode == "era-morph" and body.get("timelineKind") == "timelapse"
+            label = "时光机延时关键帧策划" if timelapse else LAB_PLAN_LABELS[mode]
+            request_id = commercial.text(body["requestId"], "请求号", 80) if "requestId" in body else f"labs-plan-{secrets.token_hex(8)}"
+            plan_session = "labs-" + hashlib.sha256(request_id.encode()).hexdigest()[:32]
+            conversation = commercial.workbench_conversation(user_id, label, plan_session)
+            previous = db.execute("SELECT * FROM chat_turns WHERE conversation=? AND request_id=?",
+                                  (conversation, request_id)).fetchone()
+            if previous:
+                saved = commercial.existing_chat_reply(previous, labs_plan=True)
+                return {"plan": json.loads(saved), "billing": commercial.billing_view(previous), **self.wallet_data(db, user_id)}
+            if mode == "infographic":
+                card_count = labs_count(body.get("cardCount", 1), (1, 4))
+            elif mode == "era-morph":
+                era_count = labs_count(body.get("count", 4 if timelapse else 6), range(2, 11) if timelapse else range(3, 9))
+            elif mode == "storyboard":
+                count = labs_count(body.get("count", 9), (4, 9))
+            prompt_text = commercial.text(body.get("message", ""), "策划需求", 4000, 0)
+            if not prompt_text and mode not in ("explode", "qr-prompt", "diorama-research"):
+                raise ApiError(400, "请填写策划需求。")
             raw_history = body.get("history") if isinstance(body.get("history"), list) else []
             history_lines = []
             for turn in raw_history[-10:]:
                 if isinstance(turn, dict) and turn.get("text"):
                     role_label = "用户" if turn.get("role") == "user" else "策划师"
                     history_lines.append(f"{role_label}：{str(turn.get('text'))[:600]}")
-            convo = ("\n".join(history_lines) + f"\n用户：{prompt_text}").strip()
-            # 构造符合 language_task 校验规范的干净请求体（每次独立 session_id，彻底避免僵尸 running 锁）
-            chat_model = dict(provider.resolve(db, "chat", body.get("modelId"), "text"))
-            plan_session = f"labs-{secrets.token_hex(6)}"
+            convo = ("\n".join(history_lines) + (f"\n用户：{prompt_text}" if prompt_text else "\n用户：请根据参考图片内容自动分析并生成结构化方案。")).strip()
+            image_ids = body.get("imageIds", [])
+            if not isinstance(image_ids, list):
+                raise ApiError(400, "参考图列表格式无效。")
+            if "imageId" in body:
+                image_ids = [body["imageId"], *image_ids]
+            if any(not isinstance(aid, str) or not re.fullmatch(r"[a-f0-9]{32}", aid) for aid in image_ids):
+                raise ApiError(400, "参考图编号无效。")
+            image_ids = list(dict.fromkeys(image_ids))
+            if len(image_ids) > ecommerce.MAX_VISION_REFERENCES or (image_ids and mode not in ("explode", "qr-prompt", "prompt-polish")):
+                raise ApiError(400, "当前策划方式或数量不支持这些参考图。")
+            if not prompt_text and not image_ids and mode in ("explode", "qr-prompt"):
+                raise ApiError(400, "请填写策划需求或选择参考图。")
+            references = [(str(index), commercial.owned_asset(db, user_id, aid, image_only=True))
+                          for index, aid in enumerate(image_ids, 1)]
+            visuals = (self.server.assets, references) if references else ()
+            chat_model = provider.resolve(db, "chat", body.get("modelId"), "vision" if references else "text")
             task_body = {
-                "requestId": str(body.get("requestId") or f"labs-plan-{secrets.token_hex(8)}")[:80],
+                "requestId": request_id,
                 "modelId": chat_model["id"],
                 "tokenRates": chat_model["tokenRates"],
             }
+
+            def run_plan(parse, message=convo):
+                return self.language_task(db, user_id, task_body, message, sys_prompt, label, "plan", parse,
+                                          session_id=plan_session, visual_references=visuals, labs_plan=True)
 
             if mode == "sticker":
                 force_plan = bool(body.get("forcePlan"))
@@ -847,6 +1118,8 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
                     try:
                         parsed = commercial.parse_json_object(raw)
                     except Exception:
+                        if force_plan:
+                            raise
                         return {
                             "ready": False,
                             "reply": str(raw or "").strip() or "已收到您的想法，请再补充一下想要的主题或风格~",
@@ -856,11 +1129,15 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
                         }
                     cells = []
                     for item in (parsed.get("cells") or [])[:9]:
-                        if isinstance(item, dict):
+                        if isinstance(item, dict) and item.get("caption") and item.get("action"):
                             cells.append({
                                 "caption": str(item.get("caption") or "").strip()[:12],
                                 "action": str(item.get("action") or "").strip()[:120]
                             })
+                    if (force_plan or parsed.get("ready")) and len(cells) != 9:
+                        raise ValueError("表情包格数不完整")
+                    if not cells and not str(parsed.get("reply") or "").strip():
+                        raise ValueError("没有回复或表情包方案")
                     return {
                         "ready": bool(parsed.get("ready")) and len(cells) >= 9,
                         "reply": str(parsed.get("reply") or "已为您整理表情包企划方案。").strip(),
@@ -868,9 +1145,244 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
                         "styleNote": str(parsed.get("styleNote") or "Q版潮玩萌趣，纯白干净背景，线条清晰").strip()[:120],
                         "cells": cells
                     }
-                return self.language_task(db, user_id, task_body, convo, sys_prompt, "表情包 Skill 策划", "plan", parse_sticker, session_id=plan_session)
+                return run_plan(parse_sticker)
 
-            count = 9 if int(body.get("count", 9) or 9) == 9 else 4
+            if mode == "explode":
+                style_name = str(body.get("style") or "工业机械爆炸图")[:40]
+                has_vision = bool(references)
+                sys_prompt = (
+                    "你是顶级工业设计解剖、美食解构与博物科普图鉴专家。"
+                    + ("请**仔细观察用户上传的真实参考图片**，先精准识别图片中的真实主体是什么（如人物潮玩/手办/美食/鞋服/相机/手表/宠物/植物/建筑等，严禁照搬手机等无关模板！），再基于图片中真实可见与合理内在结构，拆解出 6 个最具看点的物理层级或核心组成部件（从外层到内芯，或从顶层到底层）。" if has_vision else
+                       "请根据用户描述的物体/美食/建筑/产品，拆解出 6 个最具看点的物理层级或核心组成部件（从外层到内芯，或从顶层到底层）。")
+                    + f"目标风格为「{style_name}」。"
+                    '严格只输出一个 JSON 对象（不要 markdown 包裹）：'
+                    '{"subjectName": "识别出的主体名称(4-16字)", "title": "图鉴主标题", "subtitle": "英文或副标题", "summary": "30字以内拆解看点", '
+                    '"parts": [{"name": "部件/食材/装备名称", "spec": "材质/克数/关键参数(4-14字)", "note": "结构或细节说明(10-28字)"}]}，'
+                    "parts 数组必须正好包含 6 项。"
+                )
+                def parse_explode(raw):
+                    parsed = commercial.parse_json_object(raw)
+                    parts = []
+                    for item in (parsed.get("parts") or [])[:8]:
+                        if isinstance(item, dict) and item.get("name"):
+                            parts.append({
+                                "name": str(item.get("name")).strip()[:26],
+                                "spec": str(item.get("spec") or "").strip()[:36],
+                                "note": str(item.get("note") or "").strip()[:90],
+                            })
+                    subj = str(parsed.get("subjectName") or parsed.get("title") or "").strip()[:28]
+                    if not parts:
+                        raise ValueError("缺少拆解部件")
+                    return {
+                        "subjectName": subj,
+                        "title": str(parsed.get("title") or subj or "万物爆炸拆解图鉴").strip()[:40],
+                        "subtitle": str(parsed.get("subtitle") or "EXPLODED VIEW").strip()[:60],
+                        "summary": str(parsed.get("summary") or "逐层悬浮拆解内部构造与材质细节。").strip()[:120],
+                        "parts": parts,
+                    }
+                return run_plan(parse_explode)
+
+            if mode == "qr-prompt":
+                style_name = str(body.get("style") or "艺术融合")[:40]
+                has_style_img = bool(references)
+                sys_prompt = (
+                    "你是全球顶级的 AI 艺术二维码视觉导演与提示词架构师。"
+                    "你的任务是将用户的简单想法（以及风格主题" + ("和用户上传的样式参考图" if has_style_img else "") + "），"
+                    "优化为一段**极富画面感、无缝融入二维码结构且可扫码**的高定中文生图提示词（120-260字）。"
+                    "必须遵守：1）全出血满画幅艺术构图，严禁出现白色外边框或生硬黑白像素马赛克贴片；"
+                    "2）巧妙利用画面中的自然元素（如屋檐阴影、山石水墨、花枝树影、霓虹灯牌、建筑窗格、涟漪云雾、服装折影等）承接二维码的明暗模块分布；"
+                    "3）将四角回字定位标自然伪装成灯笼、窗格、印章、徽章或几何建筑结构，保持中高明暗对比度以便手机扫码。"
+                    f"参考风格基调：{style_name}。"
+                    '严格只输出一个 JSON 对象（不要 markdown 包裹）：{"prompt": "优化后的完整高定中文提示词", "tips": "一句话创作亮点说明"}。'
+                )
+            elif mode == "prompt-polish":
+                scene_hint = str(body.get("scene") or "商业摄影与视觉创作")[:40]
+                sys_prompt = (
+                    f"你是顶级商业视觉提示词优化专家（当前场景：{scene_hint}）。"
+                    "请把用户的简短描述润色扩展为画面细节丰富、光影材质高级、构图清晰、可直接用于高质量生图的中文提示词（80-220字）。"
+                    '严格只输出一个 JSON 对象（不要 markdown 包裹）：{"prompt": "优化后的提示词", "tips": "简短优化亮点"}。'
+                )
+            if mode in ("qr-prompt", "prompt-polish"):
+                def parse_polish(raw):
+                    parsed = commercial.parse_json_object(raw)
+                    prompt = parsed.get("prompt")
+                    if not isinstance(prompt, str) or not prompt.strip():
+                        raise ValueError("缺少优化提示词")
+                    return {"prompt": prompt.strip()[:1200], "tips": str(parsed.get("tips") or "已完成提示词优化。").strip()[:120]}
+                return run_plan(parse_polish)
+
+            if mode == "diorama-research":
+                place_name = str(body.get("place") or "").strip()[:80]
+                sub_area = str(body.get("subArea") or "").strip()[:40]
+                full_place = f"{place_name} {sub_area}".strip()
+                raw_landmarks = str(body.get("landmarks") or prompt_text or "").strip()[:400]
+                if not full_place and not raw_landmarks:
+                    raise ApiError(400, "请选择地区或输入地点名称。")
+                # 拆出用户补充关键词，若用户未手动填写则直接联网发掘该地区核心标志性建筑
+                tokens = [t.strip() for t in re.split(r"[、，,；;\n/|]+", raw_landmarks) if t.strip()][:6]
+                queries = [
+                    f"{full_place} 标志性建筑 核心地标 著名景点 建筑外观",
+                    f"{full_place} 城市天际线 代表建筑 地理分布 实景",
+                ]
+                if tokens:
+                    queries.append(f"{full_place} {' '.join(tokens[:3])} 建筑外观 实景 位置")
+                    if len(tokens) > 3:
+                        queries.append(f"{full_place} {' '.join(tokens[3:6])} 建筑特色 实景")
+
+                fetched_sources = []
+                evidence_chunks = []
+                try:
+                    with ThreadPoolExecutor(max_workers=min(4, len(queries))) as pool:
+                        results = list(pool.map(lambda q: web_search.lookup(q, research=True), queries))
+                    seen_urls = set()
+                    for res in results:
+                        if not isinstance(res, dict):
+                            continue
+                        for src in (res.get("sources") or [])[:4]:
+                            url = str(src.get("url") or "").strip()
+                            if not url or url in seen_urls:
+                                continue
+                            seen_urls.add(url)
+                            title = str(src.get("title") or "").strip()[:80]
+                            snippet = str(src.get("pageExcerpt") or src.get("snippet") or "").strip()[:280]
+                            fetched_sources.append({"title": title or url, "url": url})
+                            evidence_chunks.append(f"- [{len(fetched_sources)}] {title}：{snippet}")
+                except Exception:
+                    pass
+
+                evidence_block = "\n".join(evidence_chunks[:12]) if evidence_chunks else "（未检索到额外网页摘要，请基于准确的中国地理与城市建筑常识列出该地区真实存在的标志性建筑，严禁凭空编造。）"
+                research_convo = (
+                    f"目标地区：{full_place}\n"
+                    f"用户补充/当前参考关键词（如为空则完全由你自动发掘该地区最著名的真实地标）：{raw_landmarks or '（无，请自动发掘本地区最具代表性的 5-6 个真实标志性建筑/景点）'}\n\n"
+                    f"【联网实时检索到的真实资料线索】\n{evidence_block}\n\n"
+                    "请严格依据真实地理与上述联网资料：\n"
+                    "1. 列出该地区最核心、真实存在的 5-6 个标志性建筑或代表景观（如用户指定了具体关键词，优先核对并纳入）；\n"
+                    "2. 为每个地标写明真实的建筑外观造型、材质色彩与代表特征，绝不胡乱发挥；\n"
+                    "3. 说明这些地标在真实地理中的相对空间布局方位。"
+                )
+                sys_prompt = (
+                    "你是严谨的城市地理考据专家与微缩建筑模型总设计师。"
+                    "请严格核对目标地区真实存在的标志性建筑，禁止编造不存在的建筑或张冠李戴。"
+                    '严格只输出一个 JSON 对象（不要 markdown 包裹）：'
+                    '{"items": [{"name": "真实地标名称(2-12字)", "appearance": "该地标真实建筑外观、造型、色彩材质特征(14-36字)"}], '
+                    '"verifiedLandmarks": "按真实外观与地理方位整理好的高精度微缩地标总描述(140-260字)", '
+                    '"spatialLayout": "一句话说明真实地理空间布局方位(如北侧靠山、中央临湖、南侧现代商圈)", '
+                    '"summary": "一句话总结已自动发掘并核实的真实地标亮点(20-50字)"}。'
+                    "items 数组必须包含 5-6 个该地区真实标志性建筑。"
+                )
+                def parse_diorama_research(raw):
+                    parsed = commercial.parse_json_object(raw)
+                    items = []
+                    for it in (parsed.get("items") or [])[:8]:
+                        if isinstance(it, dict) and str(it.get("name") or "").strip():
+                            items.append({
+                                "name": str(it.get("name")).strip()[:20],
+                                "appearance": str(it.get("appearance") or "").strip()[:80],
+                                "selected": True,
+                            })
+                    verified_text = str(parsed.get("verifiedLandmarks") or "").strip()
+                    if not items:
+                        raise ValueError("缺少地标条目")
+                    if not verified_text and items:
+                        verified_text = "；".join(f"{x['name']}（{x['appearance']}）" for x in items)
+                    return {
+                        "items": items,
+                        "verifiedLandmarks": (verified_text or raw_landmarks)[:500],
+                        "spatialLayout": str(parsed.get("spatialLayout") or "").strip()[:160],
+                        "summary": str(parsed.get("summary") or f"已整理 {full_place} {len(items)} 处地标。").strip()[:120],
+                        "sources": fetched_sources[:6],
+                        "verified": bool(fetched_sources),
+                    }
+                return run_plan(parse_diorama_research, research_convo)
+
+            if mode == "infographic":
+                theme_name = str(body.get("theme") or "手绘旅行手账地图")[:40]
+                use_web_search = bool(body.get("webSearch", True))
+                info_sources = []
+                info_evidence_lines = []
+                if use_web_search and prompt_text:
+                    try:
+                        search_res = web_search.lookup(prompt_text[:120], research=True)
+                        for src in (search_res.get("sources") or [])[:5]:
+                            title = str(src.get("title") or "").strip()[:80]
+                            url = str(src.get("url") or "").strip()
+                            snippet = str(src.get("pageExcerpt") or src.get("snippet") or "").strip()[:280]
+                            if url:
+                                info_sources.append({"title": title or url, "url": url})
+                                info_evidence_lines.append(f"- [{len(info_sources)}] {title}：{snippet}")
+                    except Exception:
+                        pass
+
+                info_convo = convo
+                if info_evidence_lines:
+                    info_convo = (
+                        f"{convo}\n\n【本轮联网核实到的真实公开资料线索（请严格以此为准核对事实、数据、地名与细节，禁止编造错误内容）】\n"
+                        + "\n".join(info_evidence_lines)
+                    )
+                sys_prompt = (
+                    f"你是博物百科与国际商业财经周刊级别的顶级视觉信息图导演兼事实核查编辑。请将用户的主题或资料提炼为真实准确、高信息密度、极强可读性的视觉信息图蓝图，视觉母题为「{theme_name}」。"
+                    "【事实准确性铁律】必须优先采信联网检索资料中的真实事实、地理名称、关键数据与正确逻辑；严禁杜撰不存在的景点、错误参数或虚假数据；文案中不要提及第三方杂志商标名。"
+                    '严格只输出一个 JSON 对象（不要 markdown 包裹）：'
+                    '{"title": "吸睛主标题(6-16字)", "subtitle": "精炼副标题(10-24字)", "keyMetric": "最抓眼的核心数字/结论徽章", '
+                    '"palette": "建议配色方案描述", '
+                    '"sections": [{"heading": "模块标题(4-10字)", "bullets": ["要点1(8-18字)", "要点2(8-18字)"], "metric": "关键数字或标签", "visualCue": "该板块应绘制的具象小插画/图标描述"}]}。'
+                    f'sections 数组应包含 {4 if card_count == 4 else 5} 个逻辑清晰的板块。'
+                )
+                def parse_infographic(raw):
+                    parsed = commercial.parse_json_object(raw)
+                    sections = []
+                    for item in (parsed.get("sections") or [])[:6]:
+                        if isinstance(item, dict) and item.get("heading"):
+                            bullets = [str(b).strip()[:40] for b in (item.get("bullets") or [])[:3] if str(b).strip()]
+                            sections.append({
+                                "heading": str(item.get("heading")).strip()[:20],
+                                "bullets": bullets,
+                                "metric": str(item.get("metric") or "").strip()[:24],
+                                "visualCue": str(item.get("visualCue") or "").strip()[:80],
+                            })
+                    if not sections:
+                        raise ValueError("缺少信息图板块")
+                    return {
+                        "title": str(parsed.get("title") or "一图看懂万物").strip()[:36],
+                        "subtitle": str(parsed.get("subtitle") or "可视化知识图鉴").strip()[:60],
+                        "keyMetric": str(parsed.get("keyMetric") or "").strip()[:32],
+                        "palette": str(parsed.get("palette") or "复古羊皮纸、靛青与暖金").strip()[:60],
+                        "sections": sections,
+                        "sources": info_sources[:5],
+                        "verified": bool(info_sources),
+                    }
+                return run_plan(parse_infographic, info_convo)
+
+            if mode == "era-morph":
+                direction = (
+                    "你是延时摄影导演。围绕同一个主体、场景和机位设计连贯的关键帧。依照用户主题描绘季节、昼夜、光照或生长等渐进变化。"
+                    "每帧的 year 使用具体时刻或阶段，label 是场景短名，visualDetails 描述此帧相对上一帧的可见变化，filmStyle 描述光线和色调。"
+                    if timelapse else
+                    "你是历史视觉美术总监。设计跨越不同历史时期的年代演化时间轴。每项的 year 是年份或朝代，label 是时代短名，"
+                    "visualDetails 描述当时的服饰、建筑或道具，filmStyle 描述对应年代的摄影、色调与光影。"
+                )
+                sys_prompt = (direction + '仅输出 JSON 对象，格式为 {"theme":"主题","eras":[{"year":"阶段",'
+                              '"label":"短名","visualDetails":"具体可见细节","filmStyle":"光影及画风"}]}。'
+                              f"eras 必须正好包含 {era_count} 项，按时间顺序排列。")
+                def parse_era(raw):
+                    parsed = commercial.parse_json_object(raw)
+                    eras = []
+                    for item in (parsed.get("eras") or [])[:era_count]:
+                        if isinstance(item, dict) and (item.get("year") or item.get("label")):
+                            eras.append({
+                                "year": str(item.get("year") or "").strip()[:16],
+                                "label": str(item.get("label") or "").strip()[:18],
+                                "visualDetails": str(item.get("visualDetails") or "").strip()[:140],
+                                "filmStyle": str(item.get("filmStyle") or "").strip()[:80],
+                            })
+                    if len(eras) != era_count:
+                        raise ValueError("年代条目数不匹配")
+                    return {
+                        "theme": str(parsed.get("theme") or ("延时流转" if timelapse else "跨越世纪年代变迁")).strip()[:36],
+                        "eras": eras,
+                    }
+                return run_plan(parse_era)
+
             sys_prompt = (
                 f"你是好莱坞级电影分镜导演。请将用户的故事灵感拆解为严格 {count} 格连续的电影分镜脚本，保证同一主角连贯、起承转合完整、景别富于变化（远景/中景/特写/仰拍/俯拍交错）。"
                 '只输出一个 JSON 对象：{"reply": "简短导演阐述", "frames": [{"shot": "景别如特写/远景", "desc": "25-60字具体画面动作、光影与情绪描述"}]}，'
@@ -880,16 +1392,18 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
                 parsed = commercial.parse_json_object(raw)
                 frames = []
                 for item in (parsed.get("frames") or [])[:count]:
-                    if isinstance(item, dict):
+                    if isinstance(item, dict) and str(item.get("desc") or "").strip():
                         frames.append({
                             "shot": str(item.get("shot") or "中景").strip()[:16],
                             "desc": str(item.get("desc") or "").strip()[:160]
                         })
+                if len(frames) != count:
+                    raise ValueError("分镜数量不匹配")
                 return {
                     "reply": str(parsed.get("reply") or f"已为您拆解为 {len(frames)} 格电影分镜脚本。").strip(),
                     "frames": frames
                 }
-            return self.language_task(db, user_id, task_body, convo, sys_prompt, "电影分镜 AI 拆解", "plan", parse_story, session_id=plan_session)
+            return run_plan(parse_story)
 
         if method == "POST" and path == "/api/poster/advisor":
             body = self.json_body(4 * 1024 * 1024)
@@ -973,6 +1487,80 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
             )
             return self.language_task(db, user_id, body, json.dumps(fields, ensure_ascii=False),
                 sys_prompt, "海报 AI 帮写文案", "idea", parse_ideate, visual_references=visuals)
+        if method == "POST" and path == "/api/poster/plan-batch":
+            body = self.json_body(4 * 1024 * 1024)
+            references = commercial.poster_reference_assets(db, user_id, body)
+            visuals = (self.server.assets, references) if references else ()
+            brief = commercial.text(body.get("brief", ""), "推广需求", 3000, 0)
+            instruction = commercial.text(body.get("instruction", ""), "调整指令", 1500, 0)
+            if not brief and not instruction and not references:
+                raise ApiError(400, "请先上传产品参考图或输入推广需求。")
+            strategy = body.get("strategy", "explore")
+            if not isinstance(strategy, str) or strategy not in commercial.POSTER_BATCH_STRATEGIES:
+                strategy = "explore"
+            mode = body.get("mode", "plan")
+            if mode not in ("plan", "append", "refine"):
+                mode = "plan"
+            raw_count = body.get("count", 6)
+            try:
+                count = int(raw_count)
+            except (TypeError, ValueError):
+                count = 6
+            count = max(1, min(12, count))
+            default_format = body.get("defaultFormat", "feed")
+            if not isinstance(default_format, str) or default_format not in commercial.POSTER_FORMATS:
+                default_format = "feed"
+            format_label = commercial.text(body.get("formatLabel", ""), "基准尺寸", 60, 0) or "小红书 / 社媒（3:4）"
+            existing_cards = body.get("existingCards", [])
+            if not isinstance(existing_cards, list):
+                existing_cards = []
+            existing_summary = []
+            for idx, item in enumerate(existing_cards[:30], 1):
+                if isinstance(item, dict):
+                    existing_summary.append({
+                        "序号": idx,
+                        "维度": commercial.text(str(item.get("angle", "")), "维度", 28, 0),
+                        "标题": commercial.text(str(item.get("title", "")), "标题", 36, 0),
+                        "副标题": commercial.text(str(item.get("subtitle", "")), "副标题", 64, 0),
+                        "风格": str(item.get("styleKey", ""))[:20],
+                    })
+            fields = {
+                "模式": {"plan": "全新批量策划", "append": "在已有方案基础上追加新方案（绝不与已有维度/标题重复）", "refine": "按用户新指令优化或重写整组/指定提案"}[mode],
+                "推广需求": brief or "请深度识别附带的产品参考图，自动策划多套高转化商业宣传海报方案",
+                "本次需要输出的方案张数": count,
+                "出图策略": commercial.POSTER_BATCH_STRATEGIES[strategy],
+                "默认基准尺寸": f"{default_format}（{format_label}）",
+                "已上传参考素材列表": [{"序号": i, "标签": label, "文件名": asset["name"]} for i, (label, asset) in enumerate(references, 1)],
+            }
+            if instruction:
+                fields["用户追问/调整指令"] = instruction
+            if existing_summary:
+                fields["当前已有提案列表"] = existing_summary
+            sys_prompt = (
+                "你是资深 4A 广告创意总监与商业平面设计师。用户批量提供了产品图/界面截图与推广需求，"
+                "请你先深度识别所有附带图片的内容（如产品外观、软件界面功能、场景图、二维码等），"
+                f"然后一次性策划恰好 {count} 套差异化、可直接生图的商业宣传海报提案。\n"
+                "只输出一个合法 JSON 对象，结构严格为：\n"
+                '{"summary":"一句话说明你识别到的产品核心卖点与整组套图策略","cards":[...]}\n'
+                "其中 cards 数组每个元素必须包含以下字段：\n"
+                "- angle：4~10字创意维度标签（如「场景氛围大片」「多屏功能总览」「痛点强共鸣」「极简大字报」「社群裂变」「运动潮酷」）。\n"
+                "- title：6~14字极具商业吸引力的中文主标题（直击用户痛点或核心价值，不编造虚假价格/认证）。\n"
+                "- subtitle：8~28字副标题或卖点短词（可用 · 分隔）。\n"
+                "- badge：4~14字行动角标或标签（如「微信搜一搜」「限时体验」「新品首发」，无合适可留空字符串）。\n"
+                "- styleKey：从 campaign / minimal / lifestyle / studio / detail / festival 中选最契合的一个。\n"
+                f"- formatId：默认填 \"{default_format}\"，仅当用户明确要求不同比例时从给定尺寸 ID 中切换。\n"
+                "- imageIndexes：整数数组（从 1 开始，对应已上传参考素材列表的序号）。请像资深设计师一样按需选图：例如单屏大片可选 1 张最具代表性的图，多屏功能展示可组合选 2~4 张不同页面截图；若无参考图则填 []。\n"
+                "- prompt：120~260字极具画面感的中文商业海报生图指令，详细说明所选参考图在画面中的摆放方式（如手机样机/立体展示/多屏错落悬浮）、前景/背景场景元素、灯光色彩氛围、主副标题排版位置与视觉层级，确保生图模型能直接画出高质量成品海报。\n"
+                "严禁输出 Markdown 以外的多余解释文字，严禁编造用户未提供的具体价格数字或虚假地址。"
+            )
+            def parse_batch(reply):
+                return commercial.poster_batch_plan_result(
+                    reply, count=count, asset_count=len(references), default_format=default_format
+                )
+            return self.language_task(
+                db, user_id, body, json.dumps(fields, ensure_ascii=False),
+                sys_prompt, "海报 AI 套图策划", "plan", parse_batch, visual_references=visuals
+            )
         if method == "POST" and path == "/api/prompts/suggest":
             body = self.json_body()
             prompt = commercial.text(body.get("prompt"), "画面描述", 3000)
@@ -1356,7 +1944,7 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
 
     def language_task(self, db, owner, body, message, system, label, result_key, parse, *, max_output=4096,
                       warnings=None, research=None, research_id="", research_instruction=web_search.PPT_INSTRUCTION,
-                      session_id="", visual_references=()):
+                      session_id="", visual_references=(), labs_plan=False):
         history = commercial.request_history(body)
         streaming = "application/x-ndjson" in self.headers.get("Accept", "")
         started = False
@@ -1385,7 +1973,7 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
                 research=research, research_id=research_id, research_instruction=research_instruction,
                 on_evidence=(lambda data: send({"type": "web-search", "result": data})) if streaming else None,
                 session_id=session_id, visual_references=visual_references, context_history=history,
-                on_memory=send if streaming else None,
+                on_memory=send if streaming else None, labs_plan=labs_plan,
             )
         except (commercial.CommercialError, provider.ProviderError) as error:
             if not started:
@@ -1594,6 +2182,8 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
         send({"type": "done", "turnId": turn, "wallet": self.wallet_data(db, owner), "billing": billing})
 
     def upload_asset(self, db, user_id, rendered=False):
+        if "X-Workspace-Owner" in self.headers:
+            check_submission_owner({"ownerId": self.headers["X-Workspace-Owner"]}, user_id)
         name = unquote(self.headers.get("X-File-Name", ""))
         name = name.replace("\\", "/").split("/")[-1].strip()
         extension = Path(name).suffix.lower()

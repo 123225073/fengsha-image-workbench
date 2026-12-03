@@ -2399,9 +2399,55 @@ function adminPptOutlineRulesView() {
   </section>`;
 }
 
+// Keep the drawing engines out of login, image generation and other routes.
+const labsScripts = new Map();
+let labsLoad = null;
+let labsReady = false;
+let labsLoadFailed = false;
+function loadLabsScript(name) {
+  if (labsScripts.has(name)) return labsScripts.get(name);
+  const promise = new Promise((resolve, reject) => {
+    const script = document.createElement("script");
+    script.src = "/frontend/creative-labs" + name + ".js";
+    script.async = false;
+    script.onload = () => {
+      const labs = window.CreativeLabs;
+      const expected = {"": [], "-time": ["era-morph", "city-diorama"], "-visual": ["qr-illusion", "explode-view"],
+        "-canvas": ["magic-stage", "visual-infographic"]};
+      if (labs?.hasModule && expected[name].every(id => labs.hasModule(id))) resolve();
+      else script.onerror();
+    };
+    script.onerror = () => {
+      labsScripts.delete(name);
+      script.remove();
+      reject(new Error("创意玩法组件加载失败。"));
+    };
+    document.head.appendChild(script);
+  });
+  labsScripts.set(name, promise);
+  return promise;
+}
+function labsView() {
+  if (window.CreativeLabs && window.CreativeLabs.ownerId !== (account?.id ?? "")) {
+    location.reload();
+    return '<p role="status">正在切换创意草稿…</p>';
+  }
+  if (labsReady) {
+    window.CreativeLabs.setAssetsProvider(() => ui.files);
+    return window.CreativeLabs.view();
+  }
+  if (labsLoadFailed) return '<p role="alert">创意玩法组件加载失败。<button type="button" class="btn btn-secondary" data-action="retry-labs">重新加载</button></p>';
+  if (!labsLoad) {
+    labsLoad = loadLabsScript("").then(() => Promise.all(["-time", "-visual", "-canvas"].map(loadLabsScript)))
+      .then(() => { labsReady = true; })
+      .catch(() => { labsLoadFailed = true; })
+      .finally(() => { labsLoad = null; if (ui.route === "labs") render(); });
+  }
+  return '<p role="status">正在加载创意玩法…</p>';
+}
 const views = {
   home: homeView, tools: toolView, image: generationView, "image-edit": imageView, poster: posterView, ppt: pptView,
-  labs: () => window.CreativeLabs?.view?.() || "",
+  labs: labsView,
   projects: workspaceProjects.view, assets: assetsView, credits: creditsView, admin: adminView,
   chat: workspaceCommercial.chatView, jobs: jobsView,
   skills: () => page("创作指南", workspaceCommercial.skillsPanel(), "skills-guide", '<a href="/#chat">返回 AI 对话</a>'),
@@ -2463,8 +2509,7 @@ function render() {
     if (link.dataset.nav === ui.route) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");
   });
-  if (ui.route === "labs") {
-    window.CreativeLabs?.setAssetsProvider?.(() => ui.files || []);
+  if (ui.route === "labs" && labsReady && window.CreativeLabs.ownerId === (account?.id ?? "")) {
     window.CreativeLabs?.bind?.(content);
   } else {
     window.CreativeLabs?.unmount?.();
@@ -2491,7 +2536,7 @@ function closeMenu(restoreFocus = false) {
 async function refreshRoute() {
   const owner = identity;
   try {
-    if (["image","image-edit","poster","ppt"].includes(ui.route)) {
+    if (["image","image-edit","poster","ppt","labs"].includes(ui.route)) {
       const route = ui.route;
       const old = JSON.stringify(live.models);
       await live.catalog();
@@ -2979,6 +3024,7 @@ const actions = {
     control.setAttribute("aria-label", visible ? "隐藏密码" : "显示密码");
     control.setAttribute("aria-pressed", active(visible));
   },
+  "retry-labs": () => { labsLoadFailed = false; render(); },
   logout: async () => {
     try {
       await flushSave(true);
@@ -3143,7 +3189,7 @@ const actions = {
     if (["reference", "generation-reference"].includes(value) && !availableReferenceSlots(value === "reference" ? state.image.tool : "image").length) return notify("参考图位置不足，请移除旧图或切换模型。");
     ui.fileTarget = value;
     fileInput.value = "";
-    fileInput.multiple = !single && ["home", "reference", "generation-reference", "poster-reference", "library", "ppt"].includes(value);
+    fileInput.multiple = !single && ["home", "reference", "generation-reference", "poster-reference", "poster-refs", "library", "ppt"].includes(value);
     fileInput.accept = ["ppt", "library"].includes(value) ? documentExtensions.map(extension => "." + extension).concat(".png", ".jpg", ".jpeg", ".webp", ".gif").join(",") : "image/png,image/jpeg,image/webp,image/gif";
     fileInput.click();
   },
@@ -3296,7 +3342,124 @@ const actions = {
     save();
     render();
   },
-  "poster-mode": value => { state.poster.mode = value; save(); render(); },
+  "poster-mode": value => {
+    state.poster.mode = value;
+    if (value === "advisor") state.poster.previewTab = "batch";
+    else if (state.poster.previewTab === "batch" && !state.poster.batch?.cards?.length) state.poster.previewTab = "results";
+    save();
+    render();
+  },
+  "poster-set-primary": value => setPosterPrimarySlot(value),
+  "poster-clear-refs": () => {
+    for (const slot of posterReferenceTargets) clearPosterSlot(slot);
+    save();
+    render();
+    notify("已清空参考素材池。");
+  },
+  "poster-batch-strategy": value => {
+    const batch = posterBatchState();
+    batch.strategy = value;
+    save();
+    render();
+  },
+  "poster-batch-preset-count": value => {
+    const n = Math.max(1, Math.floor(Number(value) || 6));
+    posterBatchState().count = n;
+    save();
+    render();
+  },
+  "poster-batch-plan": () => posterBatchPlan("plan"),
+  "poster-batch-append": () => posterBatchPlan("append"),
+  "poster-batch-refine": () => {
+    if (!(posterBatchState().followUp || "").trim()) return notify("请先输入你想如何优化或调整当前提案。");
+    return posterBatchPlan("refine");
+  },
+  "poster-batch-append-followup": () => {
+    if (!(posterBatchState().followUp || "").trim()) return notify("请先输入想追加的新方向要求。");
+    return posterBatchPlan("append");
+  },
+  "poster-batch-add-manual": () => posterBatchAddManualCard(),
+  "poster-batch-run": () => posterBatchStartQueue(),
+  "poster-batch-run-single": value => posterBatchStartQueue(value),
+  "poster-batch-reroll-card": value => posterBatchPlan("reroll-card", value),
+  "poster-batch-remove-card": value => {
+    const batch = posterBatchState();
+    batch.cards = batch.cards.filter(c => c.id !== value);
+    posterBatchRuntime.queuedIds = posterBatchRuntime.queuedIds.filter(id => id !== value);
+    save();
+    render();
+  },
+  "poster-batch-toggle-ref": value => {
+    const [cardId, rawIdx] = String(value || "").split(":");
+    const idx = Number(rawIdx);
+    const card = posterBatchState().cards.find(c => c.id === cardId);
+    if (!card || !Number.isFinite(idx)) return;
+    const set = new Set(Array.isArray(card.imageIndexes) ? card.imageIndexes : []);
+    if (set.has(idx)) set.delete(idx);
+    else set.add(idx);
+    card.imageIndexes = [...set].sort((a, b) => a - b);
+    save();
+    render();
+  },
+  "poster-batch-toggle-edit": value => {
+    const card = posterBatchState().cards.find(c => c.id === value);
+    if (!card) return;
+    card.editingPrompt = !card.editingPrompt;
+    save();
+    render();
+  },
+  "poster-batch-select-all": value => {
+    const checked = value === "1";
+    for (const card of posterBatchState().cards) card.selected = checked;
+    save();
+    render();
+  },
+  "poster-batch-toggle-pause": () => {
+    posterBatchRuntime.paused = !posterBatchRuntime.paused;
+    render();
+    if (!posterBatchRuntime.paused) posterBatchPumpQueue();
+  },
+  "poster-batch-cancel-queue": () => {
+    const cancelled = posterBatchRuntime.queuedIds.length;
+    for (const card of posterBatchState().cards) {
+      if (posterBatchRuntime.queuedIds.includes(card.id) && card.status === "queued") card.status = "draft";
+    }
+    posterBatchRuntime.queuedIds = [];
+    posterBatchRuntime.paused = false;
+    save();
+    render();
+    if (cancelled) notify(`已取消 ${cancelled} 个尚未开始的排队任务。`);
+  },
+  "poster-batch-retry-failed": () => {
+    const batch = posterBatchState();
+    const failed = batch.cards.filter(c => !c.assetId && c.status === "failed");
+    if (!failed.length) return;
+    for (const card of batch.cards) card.selected = failed.some(f => f.id === card.id);
+    save();
+    posterBatchStartQueue();
+  },
+  "poster-batch-clear": () => {
+    const batch = posterBatchState();
+    batch.cards = [];
+    batch.summary = "";
+    posterBatchRuntime.queuedIds = [];
+    posterBatchRuntime.paused = false;
+    save();
+    render();
+  },
+  "poster-focus-from-batch": value => {
+    state.poster.previewTab = "results";
+    state.poster.focusedKey = value;
+    state.poster.galleryMode = "focus";
+    save();
+    render();
+  },
+  "poster-extend-from-batch": value => {
+    state.poster.previewTab = "results";
+    state.poster.focusedKey = value;
+    state.poster.galleryMode = "focus";
+    actions["poster-extend-open"](value);
+  },
   "poster-style": value => {
     const card = posterStyleCards.find(item => item.id === value);
     if (!card) return;
@@ -3706,6 +3869,24 @@ document.addEventListener("click", event => {
   }
 });
 content.addEventListener("input", event => {
+  if (event.target.dataset?.batchField) {
+    const card = posterBatchState().cards.find(c => c.id === event.target.dataset.cardId);
+    if (card) {
+      card[event.target.dataset.batchField] = event.target.value;
+      save();
+      if (event.target.dataset.batchField === "formatId") render();
+    }
+    return;
+  }
+  if (event.target.dataset?.batchToggle) {
+    const card = posterBatchState().cards.find(c => c.id === event.target.dataset.batchToggle);
+    if (card) {
+      card.selected = event.target.checked;
+      save();
+      render();
+    }
+    return;
+  }
   const field = event.target.dataset.field;
   const value = event.target.value;
   if (field === "ppt-project-switch") return;
@@ -3777,6 +3958,31 @@ content.addEventListener("input", event => {
   }
   if (field === "poster-prompt") state.poster.prompt = value;
   if (field === "poster-refine-text") state.poster.refineText = value;
+  if (field === "poster-batch-brief") posterBatchState().brief = value;
+  if (field === "poster-batch-followup") posterBatchState().followUp = value;
+  if (field === "poster-batch-custom-count") {
+    const n = Math.floor(Number(value));
+    if (Number.isFinite(n) && n >= 1) {
+      posterBatchState().count = n;
+      save();
+      const cta = content.querySelector('[data-action="poster-batch-plan"]');
+      if (cta && !pending.has("poster-batch-plan")) {
+        const hasCards = posterBatchState().cards.length > 0;
+        cta.textContent = hasCards ? `↻ 重新策划 ${n} 套` : `✨ AI 批量策划 ${n} 套`;
+      }
+      const footerCta = content.querySelector('.poster-creator-footer [data-action="poster-batch-plan"] span');
+      if (footerCta && !pending.has("poster-batch-plan")) {
+        footerCta.textContent = `✨ AI 批量策划（${n} 套方案）`;
+      }
+      return;
+    }
+  }
+  if (field === "poster-batch-format" && posterFormats.some(f => f.id === value)) {
+    posterBatchState().formatId = value;
+    save();
+    render();
+    return;
+  }
   if (field === "poster-text-mode-select" && (value === "ai" || value === "overlay")) {
     state.poster.textMode = value;
     if (value === "overlay") state.poster.promptOnly = false;
@@ -4220,6 +4426,7 @@ async function acceptFiles(files, target, pasted = false, replaceSource = false)
   const slots = reference ? availableReferenceSlots(target === "reference" ? state.image.tool : "image")
     : target === "home" ? homeReferenceSlots.filter(slot => !ui.file[slot])
     : target === "ppt" ? pptSlots.filter(slot => !ui.file[slot])
+    : target === "poster-refs" ? posterReferenceTargets.filter(slot => !ui.file[slot])
     : target === "poster-reference" ? posterReferenceSlots.filter(slot => !ui.file[slot]) : [target];
   if (!slots.length) return notify(target === "home" ? "首页最多添加 9 张参考图，请先移除一张。" : "上传位置已满，请先移除一个文件。");
   const owner = identity;
@@ -4239,7 +4446,7 @@ async function acceptFiles(files, target, pasted = false, replaceSource = false)
         if (!item) return;
         if (target === "ppt" && state.ppt !== pptDocument) return;
         if ((reference || target === "image" || target === "home") && state.image !== imageDocument) return;
-        if ((posterReferenceTargets.includes(target) || target === "logo" || target === "qr") && state.poster !== posterDocument) return;
+        if ((posterReferenceTargets.includes(target) || target === "poster-refs" || target === "logo" || target === "qr") && state.poster !== posterDocument) return;
         if (target !== "library") assignFile(slots[count], item);
         if (target === "reference") workspaceRegions.attach(slots[count]);
         count++;
@@ -4261,7 +4468,7 @@ async function acceptFiles(files, target, pasted = false, replaceSource = false)
     }
     const skipped = files.length - count - errors.length;
     notify([count ? `已添加 ${count} 个素材` : "", ...new Set(errors),
-      skipped > 0 ? (target === "home" ? `首页最多添加 9 张参考图，已跳过 ${skipped} 个文件` : reference || target === "ppt" || target === "poster-reference" ? "素材已达上限，已跳过其余文件" : "此处仅接收 1 个素材") : ""].filter(Boolean).join("。"));
+      skipped > 0 ? (target === "home" ? `首页最多添加 9 张参考图，已跳过 ${skipped} 个文件` : reference || target === "ppt" || target === "poster-reference" || target === "poster-refs" ? "素材已达上限，已跳过其余文件" : "此处仅接收 1 个素材") : ""].filter(Boolean).join("。"));
   } finally {
     if (owner === identity) {
       ui.uploading = false;
@@ -4351,7 +4558,7 @@ document.addEventListener("paste", event => {
   if (document.querySelector("dialog[open]")) return;
   const files = [...(event.clipboardData?.items || [])].filter(item => item.kind === "file" && Object.hasOwn(imageExtensions, item.type)).map(item => item.getAsFile()).filter(Boolean);
   if (!files.length) return;
-  const defaults = { home: ui.homeMode === "image" ? "home" : "", image: studioFormat() === "svg" ? "" : "generation-reference", "image-edit": "image", poster: "poster-product", ppt: state.ppt.stage === 0 ? "ppt" : "", assets: "library" };
+  const defaults = { home: ui.homeMode === "image" ? "home" : "", image: studioFormat() === "svg" ? "" : "generation-reference", "image-edit": "image", poster: "poster-refs", ppt: state.ppt.stage === 0 ? "ppt" : "", assets: "library" };
   const focused = event.target instanceof Element ? event.target.closest("[data-drop-target]")?.dataset.dropTarget : "";
   const target = focused || defaults[ui.route];
   if (!target || !defaults[ui.route]) return;
@@ -4362,7 +4569,7 @@ content.addEventListener("load", event => updateEditDimensions(event.target), tr
 
 content.addEventListener("dragover", event => {
   const zone = event.target.closest("[data-drop-target]");
-  const studioAsset = ["generation-reference", "image", "reference"].includes(zone?.dataset.dropTarget) &&
+  const studioAsset = ["generation-reference", "image", "reference", "poster-refs", "poster-product", "poster-reference"].includes(zone?.dataset.dropTarget) &&
     event.dataTransfer.types.includes(studioAssetDragType);
   if (!zone || (!studioAsset && !event.dataTransfer.types.includes("Files"))) return;
   event.preventDefault();
@@ -4383,6 +4590,9 @@ content.addEventListener("drop", event => {
   if (asset) {
     if (zone.dataset.dropTarget === "generation-reference") return actions["reference-file"](asset);
     if (zone.dataset.dropTarget === "image") return actions["edit-pick-asset"](asset);
+    if (["poster-refs", "poster-product", "poster-reference"].includes(zone.dataset.dropTarget)) {
+      return addPosterRefAsset(asset);
+    }
     if (zone.dataset.dropTarget === "reference") {
       const file = ui.files.find(item => item.id === asset && item.mime.startsWith("image/"));
       if (!file || file.id === ui.file.image?.id) return;

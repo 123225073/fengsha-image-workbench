@@ -57,6 +57,50 @@
     return new RegExp(`\\.${extension}$`, "i").test(name) ? name : `${name}.${ext}`;
   }
 
+  async function toPngBlob(blob) {
+    if (blob.type === "image/png") return blob;
+    const bitmap = await createImageBitmap(blob);
+    const canvas = document.createElement("canvas");
+    canvas.width = bitmap.width;
+    canvas.height = bitmap.height;
+    try {
+      canvas.getContext("2d").drawImage(bitmap, 0, 0);
+    } finally {
+      bitmap.close();
+    }
+    return new Promise((resolveBlob, reject) => canvas.toBlob(result => {
+      if (result) resolveBlob(result);
+      else reject(new Error("无法转换图片格式进行复制。"));
+    }, "image/png"));
+  }
+
+  function showToast(message) {
+    const toast = document.querySelector("#toast");
+    if (!toast) return;
+    toast.textContent = message;
+    toast.hidden = false;
+    clearTimeout(toast._mediaTimer);
+    toast._mediaTimer = setTimeout(() => { toast.hidden = true; }, 2800);
+  }
+
+  async function copyImage(item) {
+    const descriptor = resolve(item);
+    if (!descriptor) throw new Error("这张图片已找不到。");
+    if (!navigator.clipboard?.write || typeof ClipboardItem === "undefined") {
+      throw new Error("当前浏览器环境不支持直接复制图片，请使用 HTTPS / localhost 或先下载图片。");
+    }
+    const pngPromise = Promise.resolve(viewing?.descriptor === descriptor ? viewing.blob : getBlob(descriptor))
+      .then(source => toPngBlob(source));
+    try {
+      await navigator.clipboard.write([new ClipboardItem({ "image/png": pngPromise })]);
+    } catch {
+      const pngBlob = await pngPromise;
+      await navigator.clipboard.write([new ClipboardItem({ "image/png": pngBlob })]);
+    }
+    if (viewer.open) setStatus("已复制图片到剪贴板，可直接粘贴使用。");
+    showToast("已复制图片到剪贴板，可直接粘贴使用");
+  }
+
   async function download(item) {
     const descriptor = resolve(item);
     const blob = await (viewing?.descriptor === descriptor ? viewing.blob : getBlob(descriptor));
@@ -225,7 +269,7 @@
       items = map;
       closeMenu();
     },
-    getBlob, download, open, onEdit: null, onPoster: null
+    getBlob, copy: copyImage, download, open, onEdit: null, onPoster: null
   };
   window.workspaceMedia = api;
 
@@ -263,6 +307,7 @@
     if (!action || !context) return;
     const { descriptor, origin } = context;
     closeMenu(action !== "open");
+    if (action === "copy") copyImage(descriptor).catch(report);
     if (action === "open") open(descriptor, origin);
     if (action === "edit") edit(descriptor).catch(report);
     if (action === "poster" && api.onPoster) {
@@ -341,6 +386,7 @@
     if (dismiss) return viewer.close();
     const action = event.target.closest("button")?.dataset.mediaAction;
     if (action === "close") viewer.close();
+    if (action === "copy") copyImage(viewing.descriptor).catch(report);
     if (action === "download") download(viewing.descriptor).catch(report);
     if (action === "edit") edit(viewing.descriptor).catch(report);
     if (action === "mockup" && viewing) {

@@ -51,11 +51,11 @@ def catalog():
     }
     return [{
         "id": "auto", "name": "智能推荐", "builtIn": True,
-        "summary": "按需求中的商品主图、电商套图、促销海报或详情页词语推荐 Skill；未匹配时使用通用图片 Agent。",
+        "summary": "按需求推荐商品主图、电商套图、促销海报、详情页或微信表情包 Skill；未匹配时使用通用图片 Agent。",
         "inputs": "用自然语言说明目标；需要保留商品外观时附商品实拍。",
         "output": "对应的创作方案，或通用对话与图片操作计划。",
         "example": "给这款商品做一套电商套图，先规划用途和画面。",
-        "instructions": "自动选择只在当前内置四种 Skill 中匹配。你也可以在 AI 对话中手动指定 Skill。连续补充沿用最近同一任务的 Skill；更换商品或明确不沿用时不继承旧商品依据。",
+        "instructions": "自动选择会在当前内置创作 Skill 中匹配。你也可以在 AI 对话中手动指定 Skill。连续补充沿用最近同一任务的 Skill；更换商品或明确不沿用时不继承旧商品依据。",
         "tools": ["generate_image", "generate_from_reference"],
     }, *({
         "id": key, "name": value[0], "builtIn": True, "summary": value[1],

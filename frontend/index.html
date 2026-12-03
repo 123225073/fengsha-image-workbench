@@ -18,6 +18,7 @@
 <link rel="stylesheet" href="/frontend/workbench-progress.css">
 <link rel="stylesheet" href="/frontend/studio-3d.css">
 <link rel="stylesheet" href="/frontend/creative-labs.css">
+<link rel="stylesheet" href="/frontend/creative-labs-ext.css">
 <link rel="icon" href="/frontend/brand.png" type="image/png">
 </head>
 <body class="booting">
@@ -122,6 +123,7 @@
   <header class="media-header">
     <div class="media-heading"><h2 id="media-title">查看图片</h2><p id="media-dimensions"></p></div>
     <div class="media-actions">
+      <button type="button" data-media-action="copy">复制图片</button>
       <button type="button" data-media-action="mockup">3D 样机预览</button>
       <button type="button" data-media-action="edit">送去图片编辑</button>
       <button type="button" data-media-action="download">下载图片</button>
@@ -146,6 +148,7 @@
 <dialog id="ppt-present-dialog" class="ppt-present-dialog" aria-label="全屏幻灯片放映"></dialog>
 <dialog id="command-palette-dialog" class="command-palette-dialog" aria-labelledby="cmd-title"></dialog>
 <div id="media-menu" role="menu" aria-label="图片操作" hidden>
+  <button type="button" role="menuitem" data-media-menu="copy">复制图片</button>
   <button type="button" role="menuitem" data-media-menu="open">查看大图</button>
   <button type="button" role="menuitem" data-media-menu="edit">送去图片编辑</button>
   <button type="button" role="menuitem" data-media-menu="poster">用作海报产品图</button>
@@ -180,7 +183,6 @@
 <script src="/frontend/animation.js" defer data-optional></script>
 <script src="/frontend/mockup-3d-engine.js" defer></script>
 <script src="/frontend/studio-3d.js" defer></script>
-<script src="/frontend/creative-labs.js" defer></script>
 <script src="/frontend/app.js" defer></script>
 </body>
 </html>

@@ -9,8 +9,8 @@
    ========================================================================== */
 
 (() => {
-  const POINT_SCALE = 1_000_000;
-  const STORAGE_KEY = "fengsha.creativeLabs.v3";
+  const ownerId = account?.id ?? "";
+  const STORAGE_KEY = "fengsha.creativeLabs.v4:" + (ownerId || "guest");
 
   function roundRectPath(ctx, x, y, w, h, r) {
     const rr = Math.max(0, Math.min(r || 0, Math.abs(w) / 2, Math.abs(h) / 2));
@@ -23,38 +23,53 @@
     ctx.closePath();
   }
 
+  const LAB_CATEGORIES = [
+    {id: "all", label: "全部玩法"},
+    {id: "magic", label: "时光 & 视觉魔术"},
+    {id: "studio3d", label: "3D & 空间交互"},
+    {id: "commercial", label: "商业 & 知识创作"}
+  ];
+
   const LAB_ITEMS = [
     {
       id: "ip-kit",
+      category: "commercial",
       badge: "18 款物料",
       title: "AI 全套 IP / 销售物料",
       desc: "涵盖潮玩、穿搭、线下广告与电商公域 18 种高频商业物料，自由勾选批量生成真实棚拍大片"
     },
     {
       id: "pose-director",
+      category: "studio3d",
       badge: "3D 控姿",
       title: "3D 可动人偶 · 姿态导演台",
       desc: "自由拖拽全身关节与 360° 摄影机位，将 3D 骨架与角色图融合，精准控制 AI 拍照姿势与场景"
     },
     {
       id: "character-studio",
+      category: "commercial",
       badge: "公域裂变",
       title: "角色工坊 · 表情包 / 三视图 / 分镜",
-      desc: "一键生成微信表情包 9 宫格（自动切 9 张单图）、IP 标准三视图与 4 格不崩脸电影分镜"
+      desc: "一键生成微信表情包 9 宫格（自动切 9 张单图）、IP 标准三视图与 9 格不崩脸电影分镜"
     },
     {
       id: "stage-3d",
+      category: "studio3d",
       badge: "空间布景",
       title: "3D 商业空间搭景台",
       desc: "在 3D 空间自由摆放展台、拱门、镜面球与主光构图，AI 严格按白模透视渲染成高奢商业大片"
     },
     {
       id: "mockup-pro",
+      category: "studio3d",
       badge: "AI 实景",
       title: "3D 样机影棚 Pro",
       desc: "6 款 3D 载体支持图片缩放平移居中、8 种炫酷展厅光影、AI 生成实景背景与高清 MP4 录屏"
     }
   ];
+
+  const EXTERNAL_MODULES = new Map();
+  let cachedExtPersist = {};
 
   const BUILTIN_SAMPLES = [
     {id: "sample-hero", name: "风沙主视觉示例", url: "/frontend/fengsha-hero.webp"},
@@ -319,6 +334,8 @@
 
   const state = {
     activeLab: "ip-kit",
+    labCategory: "all",
+    headerCollapsed: true,
     sourceUrl: BUILTIN_SAMPLES[0].url,
     sourceName: BUILTIN_SAMPLES[0].name,
     sourceAssetId: "",
@@ -331,6 +348,7 @@
     ipBrand: "风沙工作室",
     ipStyle: "luxury",
     ipCategory: "全部",
+    ipExtraPrompt: "",
     ipSelected: ["blindbox", "cafe-tote", "hoodie", "giftbox", "billboard", "desk-flatlay"],
     ipResults: {}, // sceneId -> {status, startAt, url, error, elapsed}
     ipBusy: false,
@@ -403,49 +421,143 @@
   let assetsProvider = () => [];
   let mountedRoot = null;
   let globalTickTimer = 0;
-  let catalogLoaded = false;
   let stageKeyBound = false;
 
-  /* -------------------- 本地持久化：保留已生成的作品与布局 -------------------- */
-  function persistLabsState() {
-    try {
-      const savedIp = {};
-      for (const [k, v] of Object.entries(state.ipResults || {})) {
-        if (v && v.url) savedIp[k] = {status: "succeeded", url: v.url};
+  /* -------------------- 本地持久化：防抖写入，零卡顿保留作品与布局 -------------------- */
+  let persistTimer = 0;
+  const draftSections = ["navigation", "source", "ip", "char", "pose", "stage",
+    "era-morph", "city-diorama", "qr-illusion", "explode-view", "magic-stage", "visual-infographic"];
+  const loadedSections = new Map();
+  let localSections;
+  const conflictingSections = new Set();
+  function snapshotSections() {
+    const savedIp = {};
+    for (const [k, v] of Object.entries(state.ipResults || {})) {
+      if (v && v.url) savedIp[k] = {status: "succeeded", url: v.url};
+    }
+    const sections = Object.create(null);
+    for (const [id, mod] of EXTERNAL_MODULES.entries()) {
+      if (typeof mod.getPersistData === "function") {
+        sections[id] = JSON.stringify(mod.getPersistData());
       }
-      const snapshot = {
-        activeLab: state.activeLab,
-        sourceUrl: state.sourceUrl && !state.sourceUrl.startsWith("blob:") ? state.sourceUrl : "",
-        sourceName: state.sourceName,
-        sourceAssetId: state.sourceAssetId,
-        ipBrand: state.ipBrand,
-        ipStyle: state.ipStyle,
-        ipResults: savedIp,
-        poseResultUrl: state.poseResultUrl || "",
-        charMode: state.charMode,
-        charResultUrl: state.charResultUrl || "",
-        charStickerStyleNote: state.charStickerStyleNote,
-        charStickerCells: state.charStickerCells,
-        charStoryCount: state.charStoryCount,
-        charStoryPrompt: state.charStoryPrompt,
-        charStoryFrames: state.charStoryFrames,
-        stageObjects: state.stageObjects,
-        stageResultUrl: state.stageResultUrl || ""
-      };
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(snapshot));
-    } catch {}
+    }
+    const snapshot = {
+      activeLab: state.activeLab,
+      labCategory: state.labCategory,
+      headerCollapsed: state.headerCollapsed,
+      sourceUrl: state.sourceUrl && !state.sourceUrl.startsWith("blob:") ? state.sourceUrl : "",
+      sourceName: state.sourceName,
+      sourceAssetId: state.sourceAssetId,
+      ipBrand: state.ipBrand,
+      ipStyle: state.ipStyle,
+      ipSelected: state.ipSelected,
+      ipExtraPrompt: state.ipExtraPrompt,
+      ipResults: savedIp,
+      poseJoints: state.poseJoints,
+      posePreset: state.posePreset,
+      poseScene: state.poseScene,
+      poseCustomBg: state.poseCustomBg,
+      poseCamYaw: state.poseCamYaw,
+      poseCamPitch: state.poseCamPitch,
+      poseCamZoom: state.poseCamZoom,
+      poseExtraPrompt: state.poseExtraPrompt,
+      poseResultUrl: state.poseResultUrl || "",
+      charMode: state.charMode,
+      charResultUrl: state.charResultUrl || "",
+      charStickerStyleNote: state.charStickerStyleNote,
+      charStickerChat: (state.charStickerPlanning ? state.charStickerChat.slice(0, -1) : state.charStickerChat).slice(-50),
+      charStickerInput: state.charStickerInput || (state.charStickerPlanning ? state.charStickerChat.at(-1)?.text : ""),
+      charStickerCells: state.charStickerCells,
+      charStoryCount: state.charStoryCount,
+      charStoryPrompt: state.charStoryPrompt,
+      charStoryFrames: state.charStoryFrames,
+      stageObjects: state.stageObjects,
+      stageCustomPrompt: state.stageCustomPrompt,
+      stageResultUrl: state.stageResultUrl || ""
+    };
+    const groups = {};
+    for (const [field, value] of Object.entries(snapshot)) {
+      const section = field.match(/^(source|ip|char|pose|stage)/)?.[0] || "navigation";
+      (groups[section] ||= {})[field] = value;
+    }
+    for (const [id, value] of Object.entries(groups)) sections[id] = JSON.stringify(value);
+    return sections;
+  }
+
+  function flushPersistLabsState() {
+    clearTimeout(persistTimer);
+    persistTimer = 0;
+    if (!localSections) return;
+    try {
+      const storage = ownerId ? localStorage : sessionStorage;
+      for (const [id, value] of Object.entries(snapshotSections())) {
+        if (localSections[id] === value) continue;
+        const key = STORAGE_KEY + ":" + id;
+        const latest = storage.getItem(key);
+        if (conflictingSections.has(id) || (ownerId && latest !== loadedSections.get(id) && latest !== value)) {
+          sessionStorage.setItem(key + ":tab", value);
+          conflictingSections.add(id);
+          const notice = mountedRoot?.querySelector("[data-labs-conflict]");
+          if (notice) notice.hidden = false;
+        } else {
+          storage.setItem(key, value);
+          loadedSections.set(id, value);
+        }
+        localSections[id] = value;
+      }
+    } catch { showQuickToast("浏览器未能保存创意草稿，请先下载需要保留的作品。"); }
+  }
+
+  function persistLabsState(immediate = false) {
+    if (immediate) {
+      flushPersistLabsState();
+      return;
+    }
+    if (persistTimer) clearTimeout(persistTimer);
+    persistTimer = setTimeout(flushPersistLabsState, 180);
+  }
+  if (typeof window !== "undefined") {
+    window.addEventListener("beforeunload", () => {
+      if (persistTimer) flushPersistLabsState();
+    });
   }
 
   function hydrateLabsState() {
     try {
-      const raw = localStorage.getItem(STORAGE_KEY);
-      if (!raw) return;
-      const data = JSON.parse(raw);
-      if (!data || typeof data !== "object") return;
-      if (data.activeLab && LAB_ITEMS.some(x => x.id === data.activeLab)) state.activeLab = data.activeLab;
+      const storage = ownerId ? localStorage : sessionStorage;
+      const data = {ext: {}};
+      for (const id of draftSections) {
+        const key = STORAGE_KEY + ":" + id;
+        const raw = storage.getItem(key);
+        loadedSections.set(id, raw);
+        const tabCopy = ownerId ? sessionStorage.getItem(key + ":tab") : null;
+        if (tabCopy) conflictingSections.add(id);
+        if (!raw && !tabCopy) continue;
+        let values;
+        try { values = JSON.parse(tabCopy || raw); } catch { continue; }
+        if (id.includes("-")) data.ext[id] = values;
+        else Object.assign(data, values);
+      }
+      if (data.activeLab) state.activeLab = data.activeLab;
+      if (data.labCategory) state.labCategory = data.labCategory;
+      if (typeof data.headerCollapsed === "boolean") state.headerCollapsed = data.headerCollapsed;
+      if (data.ext && typeof data.ext === "object") cachedExtPersist = data.ext;
       if (data.sourceUrl) { state.sourceUrl = data.sourceUrl; state.sourceName = data.sourceName || "已保存源图"; }
       if (data.sourceAssetId) state.sourceAssetId = data.sourceAssetId;
-      if (data.ipBrand) state.ipBrand = data.ipBrand;
+      if (typeof data.ipBrand === "string") state.ipBrand = data.ipBrand;
+      for (const field of ["ipExtraPrompt", "poseExtraPrompt", "poseCustomBg", "stageCustomPrompt", "charStickerInput", "charStoryPrompt"]) {
+        if (typeof data[field] === "string") state[field] = data[field];
+      }
+      if (Object.hasOwn(POSE_PRESETS, data.posePreset)) state.posePreset = data.posePreset;
+      if (POSE_SCENES.some(scene => scene.id === data.poseScene)) state.poseScene = data.poseScene;
+      for (const field of ["poseCamYaw", "poseCamPitch", "poseCamZoom"]) {
+        if (Number.isFinite(data[field])) state[field] = data[field];
+      }
+      if (Array.isArray(data.ipSelected)) state.ipSelected = IP_SCENES.filter(sc => data.ipSelected.includes(sc.id)).map(sc => sc.id);
+      if (Array.isArray(data.charStickerChat)) state.charStickerChat = data.charStickerChat.filter(turn =>
+        turn && ["ai", "user"].includes(turn.role) && typeof turn.text === "string").slice(-50);
+      if (data.poseJoints && Object.keys(state.poseJoints).every(key => Array.isArray(data.poseJoints[key])
+          && data.poseJoints[key].length === 3 && data.poseJoints[key].every(Number.isFinite))) state.poseJoints = data.poseJoints;
       if (data.ipStyle) state.ipStyle = data.ipStyle;
       if (data.ipResults && typeof data.ipResults === "object") state.ipResults = data.ipResults;
       if (data.poseResultUrl) state.poseResultUrl = data.poseResultUrl;
@@ -454,7 +566,6 @@
       if (data.charStickerStyleNote) state.charStickerStyleNote = data.charStickerStyleNote;
       if (Array.isArray(data.charStickerCells) && data.charStickerCells.length === 9) state.charStickerCells = data.charStickerCells;
       if (data.charStoryCount === 4 || data.charStoryCount === 9) state.charStoryCount = data.charStoryCount;
-      if (data.charStoryPrompt) state.charStoryPrompt = data.charStoryPrompt;
       if (Array.isArray(data.charStoryFrames) && data.charStoryFrames.length === 9) state.charStoryFrames = data.charStoryFrames;
       if (Array.isArray(data.stageObjects) && data.stageObjects.length) {
         state.stageObjects = data.stageObjects.map(o => ({...o, rot: Number(o.rot || 0)}));
@@ -468,6 +579,11 @@
     if (scope === "all" || scope === "pose-director") { state.poseResultUrl = ""; state.poseStatus = ""; }
     if (scope === "all" || scope === "character-studio") { state.charResultUrl = ""; state.charSlices = []; state.charStatus = ""; }
     if (scope === "all" || scope === "stage-3d") { state.stageResultUrl = ""; state.stageStatus = ""; }
+    for (const [id, mod] of EXTERNAL_MODULES.entries()) {
+      if ((scope === "all" || scope === id) && typeof mod.clearOutputs === "function") {
+        try { mod.clearOutputs(); } catch {}
+      }
+    }
     persistLabsState();
     renderStage();
   }
@@ -482,12 +598,7 @@
   }
 
   function formatPoints(units) {
-    const num = Number(units || 0);
-    if (!Number.isFinite(num) || num <= 0) return "0.00";
-    if (num < 1000) return num.toFixed(2);
-    const amount = Math.abs(num);
-    const fraction = String(Math.round(amount) % POINT_SCALE).padStart(6, "0").replace(/(\d{2})0+$/, "$1");
-    return Math.floor(amount / POINT_SCALE) + "." + fraction;
+    return points(units);
   }
 
   function sanitizeName(name, fallback = "creative-lab") {
@@ -554,8 +665,17 @@
     const dosTime = ((now.getHours() & 0x1f) << 11) | ((now.getMinutes() & 0x3f) << 5) | ((now.getSeconds() >> 1) & 0x1f);
     const dosDate = (((Math.max(1980, now.getFullYear()) - 1980) & 0x7f) << 9) | (((now.getMonth() + 1) & 0x0f) << 5) | (now.getDate() & 0x1f);
 
+    const usedNames = new Set();
     for (const file of files) {
-      const nameBytes = encoder.encode(file.name);
+      const parts = String(file.name).split(/[\\/]/).map(part => part.replace(/[<>:"|?*\u0000-\u001f]/g, "-")
+        .replace(/^[. ]+|[. ]+$/g, "").replace(/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?=\.|$)/i, "_$1")).filter(Boolean);
+      const original = parts.join("/") || "image.png";
+      let name = original;
+      for (let suffix = 2; usedNames.has(name.toLowerCase()); suffix++) {
+        name = original.replace(/(\.[^./]+)?$/, (_, ext) => ` (${suffix})${ext || ""}`);
+      }
+      usedNames.add(name.toLowerCase());
+      const nameBytes = encoder.encode(name);
       const data = file.bytes;
       const sum = crc32(data);
 
@@ -622,7 +742,7 @@
       onProgress?.(`正在打包第 ${i + 1} / ${entries.length} 张图片…`);
       try {
         const resp = await fetch(item.url);
-        if (!resp.ok) continue;
+        if (!resp.ok) throw new Error();
         const buf = await resp.arrayBuffer();
         const ct = resp.headers.get("content-type") || "";
         const ext = ct.includes("jpeg") ? "jpg" : ct.includes("webp") ? "webp" : "png";
@@ -630,7 +750,7 @@
           ? item.name
           : `${item.name}.${ext}`;
         packed.push({name: fname, bytes: new Uint8Array(buf)});
-      } catch {}
+      } catch { throw new Error(`无法读取第 ${i + 1} 张「${item.name}」，请检查图片后重新打包。`); }
     }
     if (!packed.length) throw new Error("没有可打包的有效图片。");
     const zipBlob = buildZipBlob(packed);
@@ -657,22 +777,130 @@
       list.push({url: src, name: `角色工坊切图/${String(i + 1).padStart(2, "0")}-${state.charMode === "sticker" ? "表情" : "分镜"}`});
     });
     if (state.stageResultUrl) list.push({url: state.stageResultUrl, name: "3D空间搭景商业大片"});
+    for (const mod of EXTERNAL_MODULES.values()) {
+      if (typeof mod.collectImages === "function") {
+        try {
+          const items = mod.collectImages() || [];
+          items.forEach(it => { if (it && it.url) list.push(it); });
+        } catch {}
+      }
+    }
     return list;
+  }
+
+  /* -------------------- 共享画布 MP4/WebM 视频录制器 -------------------- */
+  function pickRecorderFormat() {
+    if (typeof MediaRecorder === "undefined" || typeof MediaRecorder.isTypeSupported !== "function") {
+      return null;
+    }
+    const candidates = [
+      {mimeType: "video/mp4;codecs=avc1.42E01E", ext: "mp4"},
+      {mimeType: "video/webm;codecs=vp9", ext: "webm"},
+      {mimeType: "", ext: "webm"}
+    ];
+    for (const item of candidates) {
+      if (!item.mimeType || MediaRecorder.isTypeSupported(item.mimeType)) return item;
+    }
+    return {mimeType: "", ext: "webm"};
+  }
+
+  function triggerBlobDownload(blob, filename) {
+    const dlUrl = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = dlUrl;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(dlUrl), 3500);
+  }
+
+  async function recordCanvasAnimation({canvas, durationMs = 6000, fps = 30, drawFrame, onProgress}) {
+    const fmt = pickRecorderFormat();
+    if (!fmt || !canvas || typeof canvas.captureStream !== "function") {
+      throw new Error("当前浏览器暂不支持画布视频录制，请使用新版 Chrome 或 Edge。");
+    }
+    // H.264 / MP4 YUV420 要求偶数宽高
+    canvas.width = Math.max(320, canvas.width & ~1);
+    canvas.height = Math.max(240, canvas.height & ~1);
+    const stream = canvas.captureStream(fps);
+    const chunks = [];
+    const options = fmt.mimeType ? {mimeType: fmt.mimeType, videoBitsPerSecond: 6_500_000} : {videoBitsPerSecond: 6_500_000};
+    let recorder;
+    try {
+      recorder = new MediaRecorder(stream, options);
+    } catch {
+      try { recorder = new MediaRecorder(stream); }
+      catch (error) { stream.getTracks().forEach(track => track.stop()); throw error; }
+    }
+    recorder.ondataavailable = e => { if (e.data && e.data.size > 0) chunks.push(e.data); };
+
+    return new Promise((resolve, reject) => {
+      let stopped = false;
+      const cleanup = () => {
+        try { stream.getTracks().forEach(t => t.stop()); } catch {}
+      };
+      const fail = error => {
+        if (stopped) return;
+        stopped = true;
+        if (recorder.state !== "inactive") recorder.stop();
+        cleanup();
+        reject(error);
+      };
+      recorder.onerror = () => fail(new Error("视频编码过程发生异常，请重试。"));
+      recorder.onstop = () => {
+        cleanup();
+        if (stopped) return;
+        stopped = true;
+        const mime = recorder.mimeType || chunks[0]?.type || fmt.mimeType || "video/webm";
+        const blob = new Blob(chunks, {type: mime});
+        if (!blob.size) {
+          reject(new Error("录制结果为空，请重试。"));
+          return;
+        }
+        resolve({blob, url: URL.createObjectURL(blob), ext: mime.includes("mp4") ? "mp4" : "webm"});
+      };
+
+      const startAt = performance.now();
+      try { drawFrame(0, 0); recorder.start(180); }
+      catch (error) { fail(error); return; }
+
+      const step = now => {
+        if (stopped) return;
+        const elapsed = now - startAt;
+        const progress = Math.min(1, elapsed / Math.max(500, durationMs));
+        try {
+          drawFrame(progress, elapsed);
+          onProgress?.(progress, elapsed);
+        } catch (err) {
+          fail(err);
+          return;
+        }
+        if (progress < 1) {
+          requestAnimationFrame(step);
+        } else {
+          setTimeout(() => {
+            if (recorder.state !== "inactive") recorder.stop();
+          }, 120);
+        }
+      };
+      requestAnimationFrame(step);
+    });
   }
 
   /* -------------------- 全局动态读秒时钟 -------------------- */
   function startTickLoop() {
     stopTickLoop();
     globalTickTimer = setInterval(() => {
-      if (!mountedRoot) return;
+      if (!mountedRoot || document.hidden) return;
       const now = performance.now();
-      mountedRoot.querySelectorAll("[data-live-timer]").forEach(el => {
+      document.querySelectorAll("[data-live-timer]").forEach(el => {
         const start = Number(el.dataset.liveTimer || 0);
         if (start > 0) {
           el.textContent = `${((now - start) / 1000).toFixed(1)}s`;
         }
       });
-    }, 100);
+    }, 250);
   }
 
   function stopTickLoop() {
@@ -680,13 +908,47 @@
   }
 
   /* -------------------- 平台原生 API 桥接 -------------------- */
-  async function fetchJson(path, method = "GET", body = undefined, headers = {}) {
-    const req = {method, headers: {...headers}};
-    if (body instanceof Blob) req.body = body;
-    else if (body !== undefined) {
-      req.headers["Content-Type"] = "application/json";
-      req.body = JSON.stringify(body);
+  function syncLabsWallet(result) {
+    if (ownerId && ownerId === account?.id && Number.isSafeInteger(result?.points) && Array.isArray(result.ledger)) {
+      updateWallet(result);
+      document.getElementById("balance").textContent = points(result.points);
     }
+    return result;
+  }
+
+  const pendingPlans = new Map();
+  async function sendPlan(payload, send) {
+    if (!ownerId || ownerId !== account?.id) throw new Error("请先登录当前账号后再提交策划。");
+    const key = await imageReceiptKey(ownerId, "labs-plan", payload.mode, {...payload,
+      imageId: guideHashes.get(payload.imageId) || payload.imageId,
+      imageIds: payload.imageIds?.map(id => guideHashes.get(id) || id)});
+    if (pendingPlans.has(key)) return pendingPlans.get(key);
+    const receipt = readImageReceipt(key) || {id: crypto.randomUUID()};
+    rememberImageReceipt(key, receipt);
+    const run = (async () => {
+      try {
+        const chat = modelFor("chat", payload.imageId || payload.imageIds?.length ? "vision" : "text", payload.modelId);
+        const res = await send({...payload, modelId: payload.modelId || chat.selected?.id, ownerId, requestId: receipt.id});
+        if (!res?.plan) throw new Error("策划回执不完整，请用相同参数核对原提交。");
+        rememberImageReceipt(key, null);
+        return syncLabsWallet(res);
+      } catch (err) {
+        if (err.status >= 400 && err.status < 500 && ![408, 409, 429, 401, 403].includes(err.status)) {
+          rememberImageReceipt(key, null);
+        }
+        throw err;
+      } finally { pendingPlans.delete(key); }
+    })();
+    pendingPlans.set(key, run);
+    return run;
+  }
+
+  async function fetchJson(path, method = "GET", body = undefined, headers = {}) {
+    if (path === "labs/plan") return sendPlan(body, payload => api(path, method, payload));
+    if (!(body instanceof Blob)) return api(path, method, body);
+    const req = {method, headers: {...headers}};
+    req.headers["X-Workspace-Owner"] = String(ownerId);
+    req.body = body;
     const resp = await fetch("/api/" + path, req);
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) throw new Error(data?.error || `请求失败（HTTP ${resp.status}）`);
@@ -694,33 +956,41 @@
   }
 
   async function ensureCatalog() {
-    if (catalogLoaded && state.models.length) return state.models;
-    try {
-      const cat = await fetchJson("catalog");
-      const all = Array.isArray(cat.imageModels) ? cat.imageModels : (Array.isArray(cat.models) ? cat.models : []);
-      const refCapable = all.filter(m => m && m.enabled !== false && (
-        !Array.isArray(m.capabilities) ||
-        m.capabilities.some(c => String(c).includes("image") || String(c).includes("edit") || String(c).includes("reference"))
-      ));
-      state.models = refCapable.length ? refCapable : all;
-      if (!state.selectedModelId && state.models[0]) state.selectedModelId = state.models[0].id;
-      catalogLoaded = true;
-    } catch {
-      state.models = [];
-    }
+    const {options, selected} = modelFor("image", null, state.selectedModelId);
+    state.models = options;
+    state.selectedModelId = selected?.id || "";
     return state.models;
   }
 
   function getSelectedModel() {
-    return state.models.find(m => m.id === state.selectedModelId) || state.models[0] || null;
+    return modelFor("image", null, state.selectedModelId).selected || null;
   }
 
+  // A canvas guide can be uploaded under a fresh asset ID on retry.
+  const guideHashes = new Map();
+  const guideKey = STORAGE_KEY + ":guides";
+  try {
+    for (const [id, hash] of JSON.parse(sessionStorage.getItem(guideKey) || "[]")) guideHashes.set(id, hash);
+  } catch {}
+
   async function uploadCanvasToAsset(canvas, filename) {
-    const blob = await new Promise(resolve => canvas.toBlob(resolve, "image/png"));
+    const rawName = String(filename || "labs-canvas.jpg");
+    const needAlpha = /cutout|mask|alpha|layer/i.test(rawName);
+    const mime = needAlpha ? "image/png" : "image/jpeg";
+    const finalName = needAlpha
+      ? rawName.replace(/\.(jpe?g|webp)$/i, ".png")
+      : rawName.replace(/\.png$/i, ".jpg");
+    const blob = await new Promise(resolve => canvas.toBlob(resolve, mime, needAlpha ? undefined : 0.88));
     if (!blob) throw new Error("画布导出失败");
-    const res = await fetchJson("assets", "POST", blob, {"X-File-Name": encodeURIComponent(filename)});
+    const res = await fetchJson("assets", "POST", blob, {"X-File-Name": encodeURIComponent(finalName)});
     const id = res?.asset?.id || res?.id || "";
     if (!id) throw new Error("上传参考图失败，请先登录账号。");
+    const asset = res.asset || res;
+    if (ownerId === account?.id && asset.mime && !ui.files.some(file => file.id === id)) ui.files.unshift(asset);
+    const digest = await crypto.subtle.digest("SHA-256", await blob.arrayBuffer());
+    guideHashes.set(id, Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join(""));
+    if (guideHashes.size > 128) guideHashes.delete(guideHashes.keys().next().value);
+    try { sessionStorage.setItem(guideKey, JSON.stringify([...guideHashes])); } catch {}
     return id;
   }
 
@@ -738,12 +1008,10 @@
     return uploadCanvasToAsset(c, `${sanitizeName(name, "labs-ref")}.png`);
   }
 
-  async function submitAiImageJobs(items) {
-    await ensureCatalog();
-    const model = getSelectedModel();
-    if (!model) throw new Error("未检测到可用的 AI 生图模型，请先登录账号。");
-    const requests = items.map((it, idx) => ({
-      requestId: `labs3-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 8)}`,
+  async function submitAiImageJobs(items, {model = getSelectedModel(), tool = "image"} = {}) {
+    if (!ownerId || ownerId !== account?.id) throw new Error("请先登录当前账号后再生成图片。");
+    if (!model) throw new Error("请先在模型中心上架图片模型。");
+    const requests = items.map(it => ({
       scope: "image",
       label: it.label.slice(0, 80),
       prompt: it.prompt,
@@ -751,29 +1019,55 @@
       imageIds: it.imageIds || [],
       modelId: model.id,
       unitPrice: Number(model.price) || 0,
-      context: {documentId: "creative-labs", operation: "generate", tool: "image"}
+      context: {documentId: "creative-labs", operation: "generate", tool}
     }));
-    const res = await fetchJson("jobs", "POST", {requests});
-    if (typeof res.balance === "number") {
-      const balEl = document.getElementById("balance");
-      if (balEl) balEl.textContent = formatPoints(res.balance);
+    const parameters = requests.map(({unitPrice, ...item}) => ({...item,
+      imageIds: item.imageIds.map(id => guideHashes.get(id) || id)}));
+    const key = await imageReceiptKey(ownerId, "creative-labs", model.id, parameters);
+    const previous = readImageReceipt(key);
+    if (!previous) {
+      for (const {imageIds} of requests) {
+        const capability = imageCapability(imageIds.length ? "image" : "text", imageIds.length);
+        if (!model.capabilities.includes(capability) || imageIds.length > model.maxReferences) {
+          throw new Error(`当前模型不支持本次输入（${imageIds.length} 张参考图），请在生图模型列表中切换。`);
+        }
+      }
     }
-    return Array.isArray(res.jobs) ? res.jobs : [];
+    const receipt = previous || {ids: items.map(() => crypto.randomUUID()), unitPrice: model.price};
+    const res = await submitImageWithReceipt(key, receipt, async () => {
+      const result = await api("jobs", "POST", {ownerId, requests: requests.map((r, i) =>
+        ({...r, unitPrice: receipt.unitPrice, requestId: receipt.ids[i]}))});
+      if (result?.jobs?.length !== items.length) throw new Error("任务回执不完整。");
+      return result;
+    });
+    syncLabsWallet(res);
+    scheduleJobs(0);
+    return res.jobs;
   }
 
   async function pollJobUntilDone(jobId) {
     const start = Date.now();
+    let lastRead = start;
     while (Date.now() - start < 180_000) {
       await new Promise(r => setTimeout(r, 1800));
-      const res = await fetchJson(`jobs/${jobId}`);
-      const job = res?.job || res;
+      let job = live.allJobs.find(item => item.id === jobId);
+      if (!job || (activeJob(job) && (!live.jobStream || Date.now() - lastRead >= 15000))) {
+        lastRead = Date.now();
+        try {
+          const res = await fetchJson(`jobs/${jobId}`);
+          job = res?.job || res;
+        } catch (err) {
+          if (err.status >= 400 && err.status < 500 && ![408, 429].includes(err.status)) return {ok: false, error: err.message};
+          continue;
+        }
+      }
       if (!job) continue;
       if (job.status === "succeeded") {
         const assetId = job.assetId || job.outputAssetId || job.result?.assetId || "";
-        return {ok: true, job, assetId, url: assetId ? `/api/assets/${assetId}` : ""};
+        return assetId ? {ok: true, job, assetId, url: `/api/assets/${assetId}`} : {ok: false, job, error: "任务已结束，缺少成品，请在生成任务中核对。"};
       }
-      if (job.status === "failed" || job.status === "canceled") {
-        return {ok: false, job, error: job.error || "生成未完成"};
+      if (["failed", "cancelled", "canceled", "unknown"].includes(job.status)) {
+        return {ok: false, job, error: job.error || jobLabels[job.status] || "生成未完成"};
       }
     }
     return {ok: false, error: "等待超时，可在「生成任务」中查看。"};
@@ -1464,7 +1758,7 @@
      ======================================================================== */
   function renderModelSelectHtml() {
     if (!state.models.length) {
-      return '<span class="meta">登录后自动加载平台 AI 生图模型</span>';
+      return '<span class="meta">暂无已上架的图片模型，请在后台模型中心配置。</span>';
     }
     const cur = getSelectedModel();
     return `<label class="labs-model-pick">
@@ -1486,28 +1780,63 @@
   }
 
   function view() {
+    if (!LAB_ITEMS.some(x => x.id === state.activeLab) && LAB_ITEMS[0]) {
+      state.activeLab = LAB_ITEMS[0].id;
+    }
     const assets = (assetsProvider() || []).filter(f => f && String(f.mime || "").startsWith("image/")).slice(0, 14);
+    const visibleLabs = state.labCategory === "all"
+      ? LAB_ITEMS
+      : LAB_ITEMS.filter(item => (item.category || "commercial") === state.labCategory);
+    const activeItem = LAB_ITEMS.find(x => x.id === state.activeLab) || LAB_ITEMS[0];
     return `
       <section class="labs-page stack">
+        <div role="status" data-labs-conflict ${conflictingSections.size ? "" : "hidden"}>
+          另一个标签页也编辑了同一玩法。本页的冲突草稿单独保存在此标签页中，刷新可恢复。
+          <button type="button" class="btn btn-secondary" data-labs-use-draft>用本页冲突项覆盖账号草稿</button>
+        </div>
+        <!-- 极简沉浸顶栏：一键切玩法 + 一键折叠/展开抬头与 11 卡片总览 -->
+        <div class="labs-compact-bar">
+          <div class="labs-compact-left">
+            <span class="labs-badge" data-lab-compact-badge>${escapeHtml(activeItem?.badge || "创意玩法")}</span>
+            <select class="labs-compact-select" data-lab-compact-select aria-label="快速切换创意玩法">
+              ${LAB_ITEMS.map(item => `<option value="${escapeHtml(item.id)}" ${item.id === state.activeLab ? "selected" : ""}>${escapeHtml(item.title)} · ${escapeHtml(item.badge)}</option>`).join("")}
+            </select>
+            <button type="button" class="btn btn-secondary labs-mini-btn" data-lab-toggle-header aria-expanded="${!state.headerCollapsed}">
+              ${state.headerCollapsed ? `📋 展开全部 ${LAB_ITEMS.length} 玩法与源图栏` : "🔼 收起抬头（专注工作台）"}
+            </button>
+          </div>
+          <div class="labs-compact-right">
+            <img src="${escapeHtml(state.sourceUrl)}" alt="" class="labs-compact-thumb labs-zoomable" data-lab-source-thumb-mini data-zoom-url="${escapeHtml(state.sourceUrl)}" data-zoom-name="${escapeHtml(state.sourceName)}" title="当前主源图：${escapeHtml(state.sourceName)}">
+            <button type="button" class="btn btn-secondary labs-mini-btn" data-open-asset-picker>📂 素材库</button>
+            <label class="btn btn-primary labs-mini-btn labs-upload-btn">
+              上传源图
+              <input type="file" accept="image/*" hidden data-lab-upload>
+            </label>
+            <button type="button" class="btn btn-ghost labs-mini-btn" data-zip-all-page title="打包下载本页全部成品">📦 打包全页图</button>
+          </div>
+        </div>
+
+        <div class="labs-collapsible-header stack${state.headerCollapsed ? " is-collapsed" : ""}" style="gap:14px" data-lab-header-wrap>
         <header class="card labs-hero">
           <div class="labs-hero-copy">
-            <span class="hero-kicker"><span class="hero-kicker-dot" aria-hidden="true"></span>CREATIVE LABS 3.0 · 顶级 AI + 3D 交互创意工坊</span>
-            <h1>3D 控姿生图 × 18 款商业周边 × 表情包切图 × 3D 实景影棚</h1>
-            <p class="meta">结合平台旗舰参考图生图与 3D 空间交互控制，产出市面上少见的高奢商业大片、IP 全套资产与公域爆款素材。</p>
+            <span class="hero-kicker"><span class="hero-kicker-dot" aria-hidden="true"></span>CREATIVE LABS 4.0 · 顶级 AI + 3D + 时光交互创意工坊</span>
+            <h1>年代变迁视频 × 隐形二维码/视错觉 × 万物拆解 × 3D 魔术画板</h1>
+            <p class="meta">全站 11 大前沿特色玩法，支持本地拖拽/自由生图、交互式视错觉与拆层重绘、高定信息图及一键融合 MP4 视频导出。</p>
           </div>
-          <div class="labs-source-panel">
+          <div class="labs-source-panel" data-lab-dropzone>
             <div class="labs-source-preview">
               <img src="${escapeHtml(state.sourceUrl)}" alt="${escapeHtml(state.sourceName)}" data-lab-source-thumb class="labs-zoomable" data-zoom-url="${escapeHtml(state.sourceUrl)}" data-zoom-name="${escapeHtml(state.sourceName)}" title="点击放大查看源图">
               <div class="labs-source-meta">
-                <strong>当前主视觉 / 角色源图</strong>
+                <strong>当前主视觉 / 源图（拖入 · 上传 · Ctrl+V 粘贴）</strong>
                 <span class="meta" data-lab-source-name>${escapeHtml(state.sourceName)}</span>
               </div>
-              <div class="row" style="gap:6px">
-                <button type="button" class="btn btn-secondary labs-mini-btn" data-zip-all-page title="将当前创意玩法页面已生成的全部图片打包成 ZIP 下载">📦 打包下载全页图</button>
+              <div class="row" style="gap:6px;flex-wrap:wrap">
+                <button type="button" class="btn btn-secondary labs-mini-btn" data-open-asset-picker title="从我的素材库与本页成品中搜索选图">📂 素材库</button>
                 <label class="btn btn-primary labs-upload-btn">
                   上传图片
                   <input type="file" accept="image/*" hidden data-lab-upload>
                 </label>
+                <button type="button" class="btn btn-ghost labs-mini-btn" data-zip-all-page title="将当前创意玩法页面已生成的全部图片打包成 ZIP 下载">📦 打包全页图</button>
               </div>
             </div>
             <div class="labs-source-picks">
@@ -1525,24 +1854,48 @@
           </div>
         </header>
 
+        <div class="labs-cat-bar row-between">
+          <div class="labs-pill-row" role="tablist" aria-label="玩法分类筛选">
+            ${LAB_CATEGORIES.map(cat => {
+              const count = cat.id === "all" ? LAB_ITEMS.length : LAB_ITEMS.filter(x => (x.category || "commercial") === cat.id).length;
+              return `<button type="button" class="btn btn-secondary labs-cat-pill" data-lab-cat="${cat.id}" aria-pressed="${state.labCategory === cat.id}">${escapeHtml(cat.label)} <span>${count}</span></button>`;
+            }).join("")}
+          </div>
+          <span class="meta">共 ${LAB_ITEMS.length} 个独立创意实验室 · 支持图片拖入、高清缩放与 MP4 视频直出</span>
+        </div>
+
         <nav class="labs-switcher" aria-label="选择特色玩法">
-          ${LAB_ITEMS.map(item => `
+          ${visibleLabs.map(item => `
             <button type="button" class="card labs-tab${state.activeLab === item.id ? " is-active" : ""}" data-lab-switch="${item.id}" aria-pressed="${state.activeLab === item.id}">
               <div class="row-between"><span class="labs-badge">${escapeHtml(item.badge)}</span><span class="labs-tab-arrow" aria-hidden="true">→</span></div>
               <strong>${escapeHtml(item.title)}</strong>
               <p class="meta">${escapeHtml(item.desc)}</p>
             </button>`).join("")}
         </nav>
+        </div>
 
         <div id="labs-stage-host" class="labs-stage-host"></div>
       </section>
     `;
   }
 
+  let activeExternalUnmount = null;
+
   function renderStage() {
     if (!mountedRoot) return;
     const host = mountedRoot.querySelector("#labs-stage-host");
     if (!host) return;
+    if (typeof activeExternalUnmount === "function") {
+      try { activeExternalUnmount(); } catch {}
+      activeExternalUnmount = null;
+    }
+
+    const extMod = EXTERNAL_MODULES.get(state.activeLab);
+    if (extMod && typeof extMod.render === "function") {
+      extMod.render(host, coreApi);
+      if (typeof extMod.unmount === "function") activeExternalUnmount = extMod.unmount;
+      return;
+    }
 
     /* -------------------- 玩法 1：18 款 AI 全套 IP / 销售物料 -------------------- */
     if (state.activeLab === "ip-kit") {
@@ -1568,7 +1921,16 @@
           </div>
 
           <div class="labs-ip-controls-2">
-            <label class="field">品牌 / IP 名称（将真实印制在物料上）<input class="input" type="text" value="${escapeHtml(state.ipBrand)}" data-ip-brand></label>
+            <div class="stack" style="gap:8px">
+              <label class="field">品牌 / IP 名称（将真实印制在物料上）<input class="input" type="text" value="${escapeHtml(state.ipBrand)}" data-ip-brand></label>
+              <div class="stack" style="gap:5px">
+                <span style="font-size:12.5px;color:var(--muted)">自定义画面与氛围补充提示词（可填配色、季节、材质、背景细节）</span>
+                <div class="labs-prompt-polish-row">
+                  <input class="input" type="text" placeholder="例如：温暖圣诞雪景氛围、丝绒红金礼盒质感、柔和丁达尔逆光…" value="${escapeHtml(state.ipExtraPrompt)}" data-ip-extra>
+                  <button type="button" class="btn btn-secondary labs-mini-btn" data-ip-polish>✨ AI 优化提示词</button>
+                </div>
+              </div>
+            </div>
             <div class="stack">
               <span style="font-size:13px;color:var(--muted)">商业摄影风格基调</span>
               <div class="labs-pill-row">
@@ -1629,6 +1991,30 @@
       bindModelSelect(host);
       bindZoomTriggers(host);
       host.querySelector("[data-ip-brand]")?.addEventListener("input", e => { state.ipBrand = e.target.value; });
+      host.querySelector("[data-ip-extra]")?.addEventListener("input", e => { state.ipExtraPrompt = e.target.value; });
+      host.querySelector("[data-ip-polish]")?.addEventListener("click", async ev => {
+        const btn = ev.currentTarget;
+        const styleObj = IP_STYLES.find(s => s.id === state.ipStyle) || IP_STYLES[0];
+        const seed = state.ipExtraPrompt.trim() || `${state.ipBrand || "品牌"} ${styleObj.name} 商业周边与棚拍大片`;
+        btn.disabled = true;
+        btn.textContent = "AI 优化中…";
+        try {
+          const out = await polishPrompt({prompt: seed, scene: "IP 周边与商业物料摄影"});
+          if (out.prompt) {
+            state.ipExtraPrompt = out.prompt;
+            const inp = host.querySelector("[data-ip-extra]");
+            if (inp) inp.value = out.prompt;
+            state.ipStatus = `✨ 已优化补充提示词：${out.tips || "可直接用于批量棚拍！"}`;
+            renderStage();
+          }
+        } catch (err) {
+          state.ipStatus = "提示词优化提示：" + (err?.message || "请先配置语言模型");
+          renderStage();
+        } finally {
+          btn.disabled = false;
+          btn.textContent = "✨ AI 优化提示词";
+        }
+      });
       host.querySelectorAll("[data-ip-style]").forEach(btn => {
         btn.addEventListener("click", () => {
           state.ipStyle = btn.dataset.ipStyle;
@@ -1692,50 +2078,48 @@
 
       const runIpScenes = async sceneIds => {
         if (state.ipBusy || !sceneIds.length) return;
-        // 单次接口上限 12 张，自动分批提交
-        const batchList = [];
-        for (let i = 0; i < sceneIds.length; i += 12) batchList.push(sceneIds.slice(i, i + 12));
+        const selectedModel = getSelectedModel();
+        const style = (IP_STYLES.find(s => s.id === state.ipStyle) || IP_STYLES[0]).text;
+        const extra = state.ipExtraPrompt.trim();
+        const brand = state.ipBrand || "风沙";
         state.ipBusy = true;
         state.ipStatus = `正在准备主视觉参考图并提交 ${sceneIds.length} 组 AI 商业棚拍任务…`;
         const startNow = performance.now();
         sceneIds.forEach(id => { state.ipResults[id] = {status: "running", startAt: startNow, url: state.ipResults[id]?.url || ""}; });
         renderStage();
         try {
-          const refId = await ensureImageUploadedToAsset(state.sourceUrl, state.sourceName, state.sourceAssetId);
-          state.sourceAssetId = refId;
-          const styleObj = IP_STYLES.find(s => s.id === state.ipStyle) || IP_STYLES[0];
-          for (const batch of batchList) {
-            const reqItems = batch.map(id => {
-              const sc = IP_SCENES.find(s => s.id === id);
-              return {
-                sceneId: id,
-                label: `IP物料-${sc.title}`,
-                prompt: sc.prompt(state.ipBrand || "风沙", styleObj.text),
-                size: ["billboard", "popup-store", "turnaround"].includes(id) ? "1344x768" : "1024x1024",
-                imageIds: [refId]
-              };
-            });
-            const jobs = await submitAiImageJobs(reqItems);
-            await Promise.all(jobs.map(async (job, idx) => {
-              const sid = reqItems[idx]?.sceneId;
-              if (!sid || !job?.id) return;
-              const out = await pollJobUntilDone(job.id);
-              state.ipResults[sid] = out.ok
-                ? {status: "succeeded", url: out.url}
-                : {status: "failed", error: out.error};
-              persistLabsState();
-              renderStage();
-            }));
-          }
-          state.ipStatus = "本轮全套商业物料已生成完毕！点击图片可滚轮放大查看细节，或点击「3D 录屏」导出视频。";
+          const sourceUrl = state.sourceUrl;
+          const refId = await ensureImageUploadedToAsset(sourceUrl, state.sourceName, state.sourceAssetId);
+          if (sourceUrl === state.sourceUrl) state.sourceAssetId = refId;
+          const items = sceneIds.map(id => {
+            const scene = IP_SCENES.find(s => s.id === id);
+            return {
+              label: `IP物料-${scene.title}`,
+              prompt: scene.prompt(brand, style) + (extra ? ` 额外画面与氛围要求：${extra}。` : ""),
+              size: ["billboard", "popup-store", "turnaround"].includes(id) ? "1344x768" : "1024x1024",
+              imageIds: [refId]
+            };
+          });
+          const jobs = await submitAiImageJobs(items, {model: selectedModel, tool: "ip_kit"});
+          await Promise.all(jobs.map(async (job, idx) => {
+            const sid = sceneIds[idx];
+            const out = await pollJobUntilDone(job.id);
+            state.ipResults[sid] = out.ok
+              ? {status: "succeeded", url: out.url}
+              : {status: "failed", error: out.error, url: state.ipResults[sid]?.url || ""};
+            persistLabsState();
+            if (state.activeLab === "ip-kit") renderStage();
+          }));
+          const delivered = sceneIds.filter(id => state.ipResults[id]?.status === "succeeded").length;
+          state.ipStatus = `本轮已交付 ${delivered} / ${sceneIds.length} 张。剩余任务可在「生成任务」核对。`;
         } catch (err) {
           state.ipStatus = "生成提示：" + (err?.message || "请先登录并确保积分充足");
           sceneIds.forEach(id => {
-            if (state.ipResults[id]?.status === "running") state.ipResults[id] = {status: "failed", error: err?.message || "提交失败"};
+            if (state.ipResults[id]?.status === "running") state.ipResults[id] = {...state.ipResults[id], status: "failed", error: err?.message || "提交失败"};
           });
         } finally {
           state.ipBusy = false;
-          renderStage();
+          if (state.activeLab === "ip-kit") renderStage();
         }
       };
 
@@ -1794,12 +2178,19 @@
                 ${POSE_SCENES.map(s => `<button type="button" class="btn btn-secondary" data-pose-scene="${s.id}" aria-pressed="${state.poseScene === s.id}">${escapeHtml(s.name)}</button>`).join("")}
               </div>
               <input class="input" type="text" placeholder="或自定义背景（如：东京涉谷十字路口雪夜…）" value="${escapeHtml(state.poseCustomBg)}" data-pose-bg>
-              <input class="input" type="text" placeholder="补充服饰/光影细节（选填，如：穿黑色风衣，电影逆光）" value="${escapeHtml(state.poseExtraPrompt)}" data-pose-extra>
+              <div class="labs-prompt-polish-row">
+                <input class="input" type="text" placeholder="补充服饰/光影细节（选填，如：穿黑色风衣，电影逆光）" value="${escapeHtml(state.poseExtraPrompt)}" data-pose-extra>
+                <button type="button" class="btn btn-secondary labs-mini-btn" data-pose-polish>✨ AI 优化</button>
+              </div>
             </div>
 
             <div class="labs-export-group stack">
-              <button type="button" class="btn btn-primary" data-pose-generate ${state.poseBusy ? "disabled" : ""}>
-                ${state.poseBusy ? "AI 正在按姿态拍摄中…" : "✨ 按此 3D 姿势与机位生成大片"}
+              ${asyncTasks.renderBar("pose")}
+              <button type="button" class="btn btn-primary" data-pose-generate>
+                ${(() => {
+                  const cnt = asyncTasks.countRunning("pose");
+                  return `✨ 按此 3D 姿势与机位生成大片${cnt ? `（后台 ${cnt} 项进行中 · 可继续并行）` : ""}`;
+                })()}
               </button>
               <button type="button" class="btn btn-ghost" data-pose-reset-cam>重置 3D 机位视角</button>
               <p class="meta">${escapeHtml(state.poseStatus || "绿球为左侧肢体，金球为右侧肢体，拖动即可实时调整。")}</p>
@@ -1860,13 +2251,14 @@
           projCache = drawPoseMannequin(canvas, false);
         }
       });
-      const endPoseDrag = () => { dragJoint = ""; dragCam = false; };
+      const endPoseDrag = () => { dragJoint = ""; dragCam = false; persistLabsState(); };
       canvas.addEventListener("pointerup", endPoseDrag);
       canvas.addEventListener("pointercancel", endPoseDrag);
       canvas.addEventListener("wheel", e => {
         e.preventDefault();
         state.poseCamZoom = Math.max(0.65, Math.min(1.6, state.poseCamZoom - Math.sign(e.deltaY) * 0.08));
         projCache = drawPoseMannequin(canvas, false);
+        persistLabsState();
       }, {passive: false});
 
       host.querySelectorAll("[data-pose-preset]").forEach(btn => {
@@ -1885,6 +2277,27 @@
       });
       host.querySelector("[data-pose-bg]")?.addEventListener("input", e => { state.poseCustomBg = e.target.value; });
       host.querySelector("[data-pose-extra]")?.addEventListener("input", e => { state.poseExtraPrompt = e.target.value; });
+      host.querySelector("[data-pose-polish]")?.addEventListener("click", async ev => {
+        const btn = ev.currentTarget;
+        const sceneObj = POSE_SCENES.find(s => s.id === state.poseScene) || POSE_SCENES[0];
+        const seed = [state.poseCustomBg.trim() || sceneObj.name, state.poseExtraPrompt.trim()].filter(Boolean).join("，");
+        btn.disabled = true; btn.textContent = "优化中…";
+        try {
+          const out = await polishPrompt({prompt: seed, scene: "3D 可动人偶控姿时尚大片"});
+          if (out.prompt) {
+            state.poseExtraPrompt = out.prompt;
+            const inp = host.querySelector("[data-pose-extra]");
+            if (inp) inp.value = out.prompt;
+            state.poseStatus = "✨ 已优化造型与光影提示词，可直接生成大片！";
+            renderStage();
+          }
+        } catch (err) {
+          state.poseStatus = "优化提示：" + (err?.message || "请先配置语言模型");
+          renderStage();
+        } finally {
+          btn.disabled = false; btn.textContent = "✨ AI 优化";
+        }
+      });
       host.querySelector("[data-pose-reset-cam]")?.addEventListener("click", () => {
         state.poseCamYaw = 18; state.poseCamPitch = 8; state.poseCamZoom = 1;
         projCache = drawPoseMannequin(canvas, false);
@@ -1892,39 +2305,47 @@
       host.querySelector("[data-pose-3d]")?.addEventListener("click", () => {
         if (state.poseResultUrl) window.Studio3D?.openMockup?.({url: state.poseResultUrl, title: "3D控姿大片.png", preset: "frame"});
       });
+      asyncTasks.bindBar(host, "pose", item => {
+        state.poseResultUrl = item.url;
+        renderStage();
+      });
       host.querySelector("[data-pose-generate]")?.addEventListener("click", async () => {
-        if (state.poseBusy) return;
-        state.poseBusy = true;
-        state.poseStartAt = performance.now();
-        state.poseStatus = "正在导出 3D 骨架姿态图并融合角色源图生成大片…";
+        const off = document.createElement("canvas");
+        drawPoseMannequin(off, true);
+        const snapSourceUrl = state.sourceUrl;
+        const snapSourceName = state.sourceName;
+        const snapSourceId = state.sourceAssetId;
+        const sceneObj = POSE_SCENES.find(s => s.id === state.poseScene) || POSE_SCENES[0];
+        const bgText = state.poseCustomBg.trim() || sceneObj.text;
+        const extra = state.poseExtraPrompt.trim();
+        const snapPrompt = `使用第 1 张参考图的人物/角色外貌、五官与核心服饰特征作为唯一主角，并严格复刻第 2 张 3D 骨架参考图的全身肢体动作姿态、身体朝向、镜头俯仰角与景别构图。场景背景为：${bgText}。${extra ? extra + "。" : ""}不要在最终画面中出现任何骨架线条或网格，呈现 8K 商业时尚摄影大片质感，光影立体真实。`;
+
+        const task = asyncTasks.start({labId: "pose", label: `3D控姿·${sceneObj.name || "大片"}`});
+        state.poseStatus = "⚡ 已将 3D 控姿大片加入后台异步队列（可继续摆新姿势并行生成）…";
         renderStage();
         try {
-          const off = document.createElement("canvas");
-          drawPoseMannequin(off, true);
           const [charId, poseId] = await Promise.all([
-            ensureImageUploadedToAsset(state.sourceUrl, state.sourceName, state.sourceAssetId),
+            ensureImageUploadedToAsset(snapSourceUrl, snapSourceName, snapSourceId),
             uploadCanvasToAsset(off, `pose-skeleton-${Date.now()}.png`)
           ]);
-          state.sourceAssetId = charId;
-          const sceneObj = POSE_SCENES.find(s => s.id === state.poseScene) || POSE_SCENES[0];
-          const bgText = state.poseCustomBg.trim() || sceneObj.text;
-          const extra = state.poseExtraPrompt.trim();
-          const prompt = `使用第 1 张参考图的人物/角色外貌、五官与核心服饰特征作为唯一主角，并严格复刻第 2 张 3D 骨架参考图的全身肢体动作姿态、身体朝向、镜头俯仰角与景别构图。场景背景为：${bgText}。${extra ? extra + "。" : ""}不要在最终画面中出现任何骨架线条或网格，呈现 8K 商业时尚摄影大片质感，光影立体真实。`;
+          if (state.sourceUrl === snapSourceUrl) state.sourceAssetId = charId;
           const jobs = await submitAiImageJobs([{
             label: "3D人偶控姿大片",
-            prompt,
+            prompt: snapPrompt,
             size: "1024x1024",
             imageIds: [charId, poseId]
           }]);
           const out = await pollJobUntilDone(jobs[0].id);
           if (!out.ok || !out.url) throw new Error(out.error || "生成失败");
+          task.finish(out.url);
           state.poseResultUrl = out.url;
           persistLabsState();
-          state.poseStatus = `✨ 控姿大片生成完成（耗时 ${((performance.now() - state.poseStartAt) / 1000).toFixed(1)}s），点击图片可滚轮放大查看！`;
+          state.poseStatus = `✨ 控姿大片生成完成（耗时 ${task.item.elapsedSec}s），点击图片可滚轮放大查看！`;
         } catch (err) {
-          state.poseStatus = "生成提示：" + (err?.message || "请先登录并确保积分充足");
+          const msg = err?.message || "请先登录并确保积分充足";
+          task.fail(msg);
+          state.poseStatus = "生成提示：" + msg;
         } finally {
-          state.poseBusy = false;
           renderStage();
         }
       });
@@ -2051,8 +2472,13 @@
               </div>` : ""}
 
             <div class="labs-export-group stack">
-              <button type="button" class="btn btn-primary" data-char-generate ${state.charBusy ? "disabled" : ""}>
-                ${state.charBusy ? "AI 正在绘制中…" : state.charMode === "sticker" ? "✨ 按 9 格方案生成表情包并自动切图" : state.charMode === "storyboard" ? `✨ 生成 ${storyCount} 格电影分镜大片` : "✨ 生成标准三视图设定集"}
+              ${asyncTasks.renderBar("character")}
+              <button type="button" class="btn btn-primary" data-char-generate>
+                ${(() => {
+                  const cnt = asyncTasks.countRunning("character");
+                  const base = state.charMode === "sticker" ? "✨ 按 9 格方案生成表情包并自动切图" : state.charMode === "storyboard" ? `✨ 生成 ${storyCount} 格电影分镜大片` : "✨ 生成标准三视图设定集";
+                  return `${base}${cnt ? `（后台 ${cnt} 项进行中 · 可继续并行）` : ""}`;
+                })()}
               </button>
               ${state.charResultUrl ? `<div class="row" style="flex-wrap:wrap">
                 <button type="button" class="btn btn-ghost" data-zoom-url="${escapeHtml(state.charResultUrl)}" data-zoom-name="角色工坊成品.png">放大查看</button>
@@ -2142,6 +2568,7 @@
         const text = String(msgText || "").trim();
         if (state.charStickerPlanning || (!text && !forcePlan)) return;
         const finalMsg = text || "请按当前聊天内容直接给我出一套完整的 9 格表情包企划方案。";
+        const history = state.charStickerChat.slice();
         state.charStickerChat.push({role: "user", text: finalMsg});
         state.charStickerInput = "";
         state.charStickerPlanning = true;
@@ -2151,7 +2578,7 @@
           const res = await fetchJson("labs/plan", "POST", {
             mode: "sticker",
             message: finalMsg,
-            history: state.charStickerChat.slice(0, -1),
+            history: history.slice(-10),
             forcePlan
           });
           const plan = res?.plan || res;
@@ -2165,9 +2592,13 @@
             state.charStatus = "✨ Skill 已生成完整 9 格表情包方案并填入下方，可直接微调或点击生图！";
           }
         } catch (err) {
-          state.charStickerChat.push({role: "ai", text: "沟通暂未完成：" + (err?.message || "请确认已登录并配置文本模型")});
+          state.charStickerChat = history;
+          state.charStickerInput = finalMsg;
+          state.charStatus = "沟通暂未完成：" + (err?.message || "请确认已登录并配置文本模型");
+          showQuickToast(state.charStatus);
         } finally {
           state.charStickerPlanning = false;
+          persistLabsState();
           renderStage();
           onUpdateDlg?.();
         }
@@ -2242,48 +2673,62 @@
         }));
         if (state.charResultUrl) entries.unshift({url: state.charResultUrl, name: `00-${sanitizeName(state.sourceName)}-整张大图`});
         const stamp = new Date().toISOString().replace(/[-:T]/g, "").slice(0, 14);
-        await downloadUrlsAsZip(entries, `${sanitizeName(state.sourceName)}-${prefix}合集-${stamp}.zip`);
+        try { await downloadUrlsAsZip(entries, `${sanitizeName(state.sourceName)}-${prefix}合集-${stamp}.zip`); }
+        catch (error) { showQuickToast(error.message); }
+      });
+
+      asyncTasks.bindBar(host, "character", async item => {
+        state.charResultUrl = item.url;
+        if (item.meta?.shouldSlice) {
+          try { state.charSlices = await sliceGrid3x3(item.url); } catch {}
+        }
+        renderStage();
       });
 
       host.querySelector("[data-char-generate]")?.addEventListener("click", async () => {
-        if (state.charBusy) return;
-        state.charBusy = true;
-        state.charStartAt = performance.now();
-        state.charSlices = [];
-        state.charStatus = "正在提交角色一致性生成任务…";
+        const snapSourceUrl = state.sourceUrl;
+        const snapSourceName = state.sourceName;
+        const snapSourceId = state.sourceAssetId;
+        const snapMode = state.charMode;
+        const snapStoryCount = storyCount;
+        let prompt = "", label = "", size = "1024x1024";
+        if (snapMode === "sticker") {
+          label = "微信表情包9宫格(Skill)";
+          const cellLines = state.charStickerCells.map((c, i) => `第${i + 1}格：配字「${c.caption}」，动作与表情为${c.action}`).join("；");
+          prompt = `严格遵循微信表情包设计规范：以参考图中的人物/IP 形象为唯一原型，绘制一套 3x3 严格等分对齐的 9 宫格微信表情包合集。画风要求：${state.charStickerStyleNote}。纯白干净背景，无多余分割黑框，每个格子内角色完整居中且互不越界，气泡中文短字清晰准确。9 格内容依次为：${cellLines}。角色五官、发型、服饰与配色 9 格 100% 严格一致。`;
+        } else if (snapMode === "turnaround") {
+          label = "角色标准三视图设定集";
+          size = "1344x768";
+          prompt = `专业级盲盒/动漫/游戏角色设计三视图设定集（Character Turnaround Sheet），干净高级浅灰摄影棚背景，横向均匀排布参考图角色的：正面全身视图、正侧面全身视图、背面全身视图，比例、服装结构、配色与五官 100% 严格统一，8K 工业概念设计图质感。`;
+        } else {
+          const gridText = snapStoryCount === 9 ? "3x3 九宫格" : "2x2 四宫格";
+          label = `${snapStoryCount}格电影连环分镜`;
+          size = "1024x1024";
+          const frameLines = activeFrames.map((f, i) => `第${i + 1}格（${f.shot}）：${f.desc}`).join("；");
+          prompt = `以参考图角色为绝对一致主角，绘制一张严格 ${gridText} 等分排布的电影级连环分镜大片（细微深色电影边框分隔，按从左到右、从上到下顺序演进）。${snapStoryCount} 格分镜内容严格如下：${frameLines}。好莱坞级电影光影、景深与色彩统一，主角外貌与服装在全部 ${snapStoryCount} 格中 100% 保持一致。`;
+        }
+        const shouldSlice = snapMode === "sticker" || (snapMode === "storyboard" && snapStoryCount === 9);
+        const task = asyncTasks.start({labId: "character", label, meta: {shouldSlice}});
+        state.charStatus = `⚡ 已将「${label}」加入后台异步队列（可继续改方案并行生成）…`;
         renderStage();
         try {
-          const refId = await ensureImageUploadedToAsset(state.sourceUrl, state.sourceName, state.sourceAssetId);
-          state.sourceAssetId = refId;
-          let prompt = "", label = "", size = "1024x1024";
-          if (state.charMode === "sticker") {
-            label = "微信表情包9宫格(Skill)";
-            const cellLines = state.charStickerCells.map((c, i) => `第${i + 1}格：配字「${c.caption}」，动作与表情为${c.action}`).join("；");
-            prompt = `严格遵循微信表情包设计规范：以参考图中的人物/IP 形象为唯一原型，绘制一套 3x3 严格等分对齐的 9 宫格微信表情包合集。画风要求：${state.charStickerStyleNote}。纯白干净背景，无多余分割黑框，每个格子内角色完整居中且互不越界，气泡中文短字清晰准确。9 格内容依次为：${cellLines}。角色五官、发型、服饰与配色 9 格 100% 严格一致。`;
-          } else if (state.charMode === "turnaround") {
-            label = "角色标准三视图设定集";
-            size = "1344x768";
-            prompt = `专业级盲盒/动漫/游戏角色设计三视图设定集（Character Turnaround Sheet），干净高级浅灰摄影棚背景，横向均匀排布参考图角色的：正面全身视图、正侧面全身视图、背面全身视图，比例、服装结构、配色与五官 100% 严格统一，8K 工业概念设计图质感。`;
-          } else {
-            const gridText = storyCount === 9 ? "3x3 九宫格" : "2x2 四宫格";
-            label = `${storyCount}格电影连环分镜`;
-            size = "1024x1024";
-            const frameLines = activeFrames.map((f, i) => `第${i + 1}格（${f.shot}）：${f.desc}`).join("；");
-            prompt = `以参考图角色为绝对一致主角，绘制一张严格 ${gridText} 等分排布的电影级连环分镜大片（细微深色电影边框分隔，按从左到右、从上到下顺序演进）。${storyCount} 格分镜内容严格如下：${frameLines}。好莱坞级电影光影、景深与色彩统一，主角外貌与服装在全部 ${storyCount} 格中 100% 保持一致。`;
-          }
+          const refId = await ensureImageUploadedToAsset(snapSourceUrl, snapSourceName, snapSourceId);
+          if (state.sourceUrl === snapSourceUrl) state.sourceAssetId = refId;
           const jobs = await submitAiImageJobs([{label, prompt, size, imageIds: [refId]}]);
           const out = await pollJobUntilDone(jobs[0].id);
           if (!out.ok || !out.url) throw new Error(out.error || "生成失败");
+          task.finish(out.url);
           state.charResultUrl = out.url;
           persistLabsState();
-          if (state.charMode === "sticker" || (state.charMode === "storyboard" && storyCount === 9)) {
+          if (shouldSlice) {
             state.charSlices = await sliceGrid3x3(out.url);
           }
-          state.charStatus = `✨ 生成完成（耗时 ${((performance.now() - state.charStartAt) / 1000).toFixed(1)}s）！`;
+          state.charStatus = `✨ 「${label}」生成完成（耗时 ${task.item.elapsedSec}s）！`;
         } catch (err) {
-          state.charStatus = "生成提示：" + (err?.message || "请先登录并确保积分充足");
+          const msg = err?.message || "请先登录并确保积分充足";
+          task.fail(msg);
+          state.charStatus = "生成提示：" + msg;
         } finally {
-          state.charBusy = false;
           renderStage();
         }
       });
@@ -2418,12 +2863,19 @@
               <div class="mockup-option-grid">
                 ${STAGE_STYLES.map(s => `<button type="button" class="btn btn-secondary" data-st-style="${s.id}" aria-pressed="${state.stageStyle === s.id}">${escapeHtml(s.name)}</button>`).join("")}
               </div>
-              <input class="input" type="text" placeholder="补充材质细节（选填，如：水波纹反光台面、悬浮金粉）" value="${escapeHtml(state.stageCustomPrompt)}" data-st-prompt>
+              <div class="labs-prompt-polish-row">
+                <input class="input" type="text" placeholder="补充材质细节（选填，如：水波纹反光台面、悬浮金粉）" value="${escapeHtml(state.stageCustomPrompt)}" data-st-prompt>
+                <button type="button" class="btn btn-secondary labs-mini-btn" data-st-polish>✨ AI 优化</button>
+              </div>
             </div>
 
             <div class="labs-export-group stack">
-              <button type="button" class="btn btn-primary" data-st-generate ${state.stageBusy ? "disabled" : ""}>
-                ${state.stageBusy ? "AI 正在实景渲染大片…" : "✨ 按此 3D 空间构图渲染商业大片"}
+              ${asyncTasks.renderBar("stage-3d")}
+              <button type="button" class="btn btn-primary" data-st-generate>
+                ${(() => {
+                  const cnt = asyncTasks.countRunning("stage-3d");
+                  return `✨ 按此 3D 空间构图渲染商业大片${cnt ? `（后台 ${cnt} 项进行中 · 可继续并行）` : ""}`;
+                })()}
               </button>
               ${state.stageFullscreen && state.stageResultUrl ? `
                 <div class="row">
@@ -2484,6 +2936,7 @@
           stageDraw = drawStage3D(canvas, false);
         }
       };
+      activeExternalUnmount = clearNudgeTimers;
       host.querySelectorAll("[data-nudge]").forEach(btn => {
         btn.addEventListener("pointerdown", e => {
           e.preventDefault();
@@ -2795,53 +3248,81 @@
         });
       });
       host.querySelector("[data-st-prompt]")?.addEventListener("input", e => { state.stageCustomPrompt = e.target.value; });
+      host.querySelector("[data-st-polish]")?.addEventListener("click", async ev => {
+        const btn = ev.currentTarget;
+        const stObj = STAGE_STYLES.find(s => s.id === state.stageStyle) || STAGE_STYLES[0];
+        const seed = state.stageCustomPrompt.trim() || `${stObj.name} 商业静物空间布景材质与光影`;
+        btn.disabled = true; btn.textContent = "优化中…";
+        try {
+          const out = await polishPrompt({prompt: seed, scene: "3D 商业空间搭景棚拍"});
+          if (out.prompt) {
+            state.stageCustomPrompt = out.prompt;
+            const inp = host.querySelector("[data-st-prompt]");
+            if (inp) inp.value = out.prompt;
+            state.stageStatus = "✨ 已优化材质与光影提示词！";
+            renderStage();
+          }
+        } catch (err) {
+          state.stageStatus = "优化提示：" + (err?.message || "请先配置语言模型");
+          renderStage();
+        } finally {
+          btn.disabled = false; btn.textContent = "✨ AI 优化";
+        }
+      });
       host.querySelector("[data-stage-3d]")?.addEventListener("click", () => {
         if (state.stageResultUrl) window.Studio3D?.openMockup?.({url: state.stageResultUrl, title: "3D搭景商业大片.png", preset: "frame"});
       });
+      asyncTasks.bindBar(host, "stage-3d", item => {
+        state.stageResultUrl = item.url;
+        renderStage();
+      });
       host.querySelector("[data-st-generate]")?.addEventListener("click", async () => {
-        if (state.stageBusy) return;
-        state.stageBusy = true;
-        state.stageStartAt = performance.now();
-        state.stageStatus = "正在将 3D 空间构图与主视觉双图送入 AI 实景渲染…";
+        const off = document.createElement("canvas");
+        const projected = drawStage3D(off, true).items || [];
+        const snapSourceUrl = state.sourceUrl;
+        const snapSourceName = state.sourceName;
+        const snapSourceId = state.sourceAssetId;
+        const stObj = STAGE_STYLES.find(s => s.id === state.stageStyle) || STAGE_STYLES[0];
+        const extra = state.stageCustomPrompt.trim();
+
+        const layoutSpecs = projected.map(({obj, p}) => {
+          const xPct = Math.round((p.x / off.width) * 100);
+          const yPct = Math.round((p.y / off.height) * 100);
+          const hPos = xPct < 38 ? "画面左侧" : xPct > 62 ? "画面右侧" : "画面水平中央";
+          const vPos = yPct < 38 ? "画面中上部" : yPct > 62 ? "画面中下部" : "画面垂直中部";
+          const depthPos = p.z > 0.25 ? "前景" : p.z < -0.25 ? "后景" : "中景";
+          const rotNote = Math.round(obj.rot || 0) !== 0 ? `，旋转角度${Math.round(obj.rot)}°` : "";
+          return `「${obj.label}」精确位于${hPos}${vPos}（水平约${xPct}%、垂直约${yPct}%、${depthPos}，缩放比例${obj.s.toFixed(1)}${rotNote}）`;
+        }).join("；");
+
+        const snapPrompt = `严格锁定空间构图与像素级坐标：以第 2 张 3D 空间布局参考图作为绝对构图蓝图，严禁擅自把主体或任何道具移动回画面中央！每个元素的精确空间位置如下：${layoutSpecs}。将第 1 张参考图的主体角色/商品精准放置在「主视觉作品」所在的确切坐标与大小比例处，其他展台、拱门、金属球、立墙均严格保持在参考图对应的左右前后位置。整体美学风格：${stObj.text}。${extra ? extra + "。" : ""}去除所有辅助网格线，呈现顶级真实材质折射、焦散光影与 8K 商业广告大片质感。`;
+
+        const task = asyncTasks.start({labId: "stage-3d", label: `3D搭景·${stObj.name || "大片"}`});
+        state.stageStatus = "⚡ 已将 3D 搭景渲染加入后台异步队列（可继续调整镜头或摆道具并行渲染下一张）…";
         renderStage();
         try {
-          const off = document.createElement("canvas");
-          const projected = drawStage3D(off, true).items || [];
           const [srcId, stageId] = await Promise.all([
-            ensureImageUploadedToAsset(state.sourceUrl, state.sourceName, state.sourceAssetId),
+            ensureImageUploadedToAsset(snapSourceUrl, snapSourceName, snapSourceId),
             uploadCanvasToAsset(off, `stage3d-layout-${Date.now()}.png`)
           ]);
-          state.sourceAssetId = srcId;
-          const stObj = STAGE_STYLES.find(s => s.id === state.stageStyle) || STAGE_STYLES[0];
-          const extra = state.stageCustomPrompt.trim();
-
-          // 动态计算每个 3D 道具的精确屏幕百分比坐标，强制 AI 严格按搭景台位置还原，不擅自居中
-          const layoutSpecs = projected.map(({obj, p}) => {
-            const xPct = Math.round((p.x / off.width) * 100);
-            const yPct = Math.round((p.y / off.height) * 100);
-            const hPos = xPct < 38 ? "画面左侧" : xPct > 62 ? "画面右侧" : "画面水平中央";
-            const vPos = yPct < 38 ? "画面中上部" : yPct > 62 ? "画面中下部" : "画面垂直中部";
-            const depthPos = p.z > 0.25 ? "前景" : p.z < -0.25 ? "后景" : "中景";
-            const rotNote = Math.round(obj.rot || 0) !== 0 ? `，旋转角度${Math.round(obj.rot)}°` : "";
-            return `「${obj.label}」精确位于${hPos}${vPos}（水平约${xPct}%、垂直约${yPct}%、${depthPos}，缩放比例${obj.s.toFixed(1)}${rotNote}）`;
-          }).join("；");
-
-          const prompt = `严格锁定空间构图与像素级坐标：以第 2 张 3D 空间布局参考图作为绝对构图蓝图，严禁擅自把主体或任何道具移动回画面中央！每个元素的精确空间位置如下：${layoutSpecs}。将第 1 张参考图的主体角色/商品精准放置在「主视觉作品」所在的确切坐标与大小比例处，其他展台、拱门、金属球、立墙均严格保持在参考图对应的左右前后位置。整体美学风格：${stObj.text}。${extra ? extra + "。" : ""}去除所有辅助网格线，呈现顶级真实材质折射、焦散光影与 8K 商业广告大片质感。`;
+          if (state.sourceUrl === snapSourceUrl) state.sourceAssetId = srcId;
           const jobs = await submitAiImageJobs([{
             label: "3D商业空间搭景大片",
-            prompt,
+            prompt: snapPrompt,
             size: "1344x768",
             imageIds: [srcId, stageId]
           }]);
           const out = await pollJobUntilDone(jobs[0].id);
           if (!out.ok || !out.url) throw new Error(out.error || "渲染失败");
+          task.finish(out.url);
           state.stageResultUrl = out.url;
           persistLabsState();
-          state.stageStatus = `✨ 商业大片渲染完成（耗时 ${((performance.now() - state.stageStartAt) / 1000).toFixed(1)}s），点击图片可放大查看细节！`;
+          state.stageStatus = `✨ 商业大片渲染完成（耗时 ${task.item.elapsedSec}s），点击图片可放大查看细节！`;
         } catch (err) {
-          state.stageStatus = "渲染提示：" + (err?.message || "请先登录并确保积分充足");
+          const msg = err?.message || "请先登录并确保积分充足";
+          task.fail(msg);
+          state.stageStatus = "渲染提示：" + msg;
         } finally {
-          state.stageBusy = false;
           renderStage();
         }
       });
@@ -2908,61 +3389,97 @@
   }
 
   function updateSourceUi(root) {
-    const thumb = root.querySelector("[data-lab-source-thumb]");
+    const thumbs = root.querySelectorAll("[data-lab-source-thumb], [data-lab-source-thumb-mini]");
     const nameEl = root.querySelector("[data-lab-source-name]");
-    if (thumb) {
+    thumbs.forEach(thumb => {
       thumb.src = state.sourceUrl;
       thumb.dataset.zoomUrl = state.sourceUrl;
       thumb.dataset.zoomName = state.sourceName;
-    }
+      thumb.title = `当前主源图：${state.sourceName}`;
+    });
     if (nameEl) nameEl.textContent = state.sourceName;
     root.querySelectorAll("[data-lab-pick-url]").forEach(el => {
       el.classList.toggle("is-active", el.dataset.labPickUrl === state.sourceUrl);
     });
   }
 
+  let sourceChange = 0;
   async function applyNewSource(url, name, assetId = "") {
+    const change = ++sourceChange;
+    let img;
+    try { img = await loadImg(url); }
+    catch {
+      if (change === sourceChange) showQuickToast("图片无法读取，请重新选图。");
+      return null;
+    }
+    if (change !== sourceChange) return null;
     state.sourceUrl = url;
     state.sourceName = name || "作品";
     state.sourceAssetId = assetId || "";
     if (mountedRoot) updateSourceUi(mountedRoot);
-    try { state.img = await loadImg(url); } catch {}
+    state.img = img;
     renderStage();
+    persistLabsState();
+    return img;
   }
 
   function bind(root) {
     mountedRoot = root;
+    localSections ||= snapshotSections();
+    root.querySelector("[data-labs-use-draft]")?.addEventListener("click", () => {
+      flushPersistLabsState();
+      try {
+        for (const id of conflictingSections) {
+          const key = STORAGE_KEY + ":" + id;
+          localStorage.setItem(key, localSections[id]);
+          loadedSections.set(id, localSections[id]);
+          sessionStorage.removeItem(key + ":tab");
+          conflictingSections.delete(id);
+        }
+        root.querySelector("[data-labs-conflict]").hidden = true;
+      } catch { showQuickToast("保存失败，本页冲突草稿仍可继续使用。"); }
+    });
     startTickLoop();
     bindZoomTriggers(root);
+    const page = root.querySelector(".labs-page");
+    for (const event of ["input", "change", "click"]) page?.addEventListener(event, () => persistLabsState());
 
-    root.querySelector("[data-zip-all-page]")?.addEventListener("click", async ev => {
-      const btn = ev.currentTarget;
-      const entries = collectAllPageGeneratedImages();
-      if (!entries.length) {
-        btn.textContent = "暂无已生图";
-        setTimeout(() => { btn.textContent = "📦 打包下载全页图"; }, 1800);
-        return;
-      }
-      btn.disabled = true;
-      try {
-        const stamp = new Date().toISOString().replace(/[-:T]/g, "").slice(0, 14);
-        const cnt = await downloadUrlsAsZip(entries, `创意玩法全套成图-${stamp}.zip`, msg => { btn.textContent = msg; });
-        btn.textContent = `已打包 ${cnt} 张 ✓`;
-        setTimeout(() => { btn.textContent = "📦 打包下载全页图"; btn.disabled = false; }, 2200);
-      } catch {
-        btn.textContent = "📦 打包下载全页图";
-        btn.disabled = false;
-      }
+    root.querySelectorAll("[data-zip-all-page]").forEach(zipBtn => {
+      zipBtn.addEventListener("click", async ev => {
+        const btn = ev.currentTarget;
+        const origText = btn.textContent;
+        const entries = collectAllPageGeneratedImages();
+        if (!entries.length) {
+          btn.textContent = "暂无已生图";
+          setTimeout(() => { btn.textContent = origText; }, 1800);
+          return;
+        }
+        btn.disabled = true;
+        try {
+          const stamp = new Date().toISOString().replace(/[-:T]/g, "").slice(0, 14);
+          const cnt = await downloadUrlsAsZip(entries, `创意玩法全套成图-${stamp}.zip`, msg => { btn.textContent = msg; });
+          btn.textContent = `已打包 ${cnt} 张 ✓`;
+          setTimeout(() => { btn.textContent = origText; btn.disabled = false; }, 2200);
+        } catch (error) {
+          showQuickToast(error.message);
+          btn.textContent = origText;
+          btn.disabled = false;
+        }
+      });
     });
 
-    root.querySelector("[data-lab-upload]")?.addEventListener("change", async e => {
-      const file = e.target.files?.[0];
-      if (!file) return;
-      if (state.localObjectUrl) URL.revokeObjectURL(state.localObjectUrl);
-      state.localObjectUrl = URL.createObjectURL(file);
+    const importLocalImageFile = async file => {
+      if (!file || !String(file.type || "").startsWith("image/")) return null;
+      const objectUrl = URL.createObjectURL(file);
+      const previousUrl = state.localObjectUrl;
       const fileName = file.name || "本地上传作品.png";
-      // 1. 立即预览并把压缩副本毫秒级写入本地持久化（防刚上传就刷新丢失）
-      await applyNewSource(state.localObjectUrl, fileName, "");
+      const img = await applyNewSource(objectUrl, fileName, "");
+      if (!img) { URL.revokeObjectURL(objectUrl); return null; }
+      const change = sourceChange;
+      state.localObjectUrl = objectUrl;
+      if (previousUrl) URL.revokeObjectURL(previousUrl);
+      let finalUrl = objectUrl;
+      let finalId = "";
       if (state.img) {
         try {
           const c = document.createElement("canvas");
@@ -2971,21 +3488,146 @@
           c.height = Math.max(64, Math.round((state.img.naturalHeight || 512) * s));
           c.getContext("2d").drawImage(state.img, 0, 0, c.width, c.height);
           state.sourceUrl = c.toDataURL("image/jpeg", 0.86);
+          finalUrl = state.sourceUrl;
           if (mountedRoot) updateSourceUi(mountedRoot);
           persistLabsState();
         } catch {}
       }
-      // 2. 登录状态下自动同步保存到平台个人素材库，升级为永久 /api/assets/{id} 原图
       try {
-        const savedId = await ensureImageUploadedToAsset(state.localObjectUrl, fileName, "");
+        const savedId = ownerId && await ensureImageUploadedToAsset(objectUrl, fileName, "");
+        if (change !== sourceChange) return null;
         if (savedId) {
           state.sourceAssetId = savedId;
           state.sourceUrl = `/api/assets/${savedId}`;
+          finalUrl = state.sourceUrl;
+          finalId = savedId;
           if (mountedRoot) updateSourceUi(mountedRoot);
           persistLabsState();
         }
-      } catch {}
+      } catch {
+        if (change !== sourceChange) return null;
+        showQuickToast("图片可在本页使用，保存到素材库失败。");
+      }
+      return {url: finalUrl, name: fileName, assetId: finalId};
+    };
+
+    coreApi.importLocalImageFile = importLocalImageFile;
+
+    root.querySelectorAll("[data-open-asset-picker]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        openAssetPickerModal({
+          title: "选择当前主视觉 / 源图",
+          onPick: item => {
+            applyNewSource(item.url, item.name, item.assetId || "").then(() => persistLabsState());
+          }
+        });
+      });
     });
+
+    root.querySelectorAll("[data-lab-upload]").forEach(input => {
+      input.addEventListener("change", async e => {
+        const file = e.target.files?.[0];
+        if (!file) return;
+        e.target.value = "";
+        await importLocalImageFile(file);
+      });
+    });
+
+    const sourceDrop = root.querySelector("[data-lab-dropzone]");
+    if (sourceDrop) {
+      sourceDrop.addEventListener("dragover", e => { e.preventDefault(); sourceDrop.classList.add("is-drop-hover"); });
+      sourceDrop.addEventListener("dragleave", () => sourceDrop.classList.remove("is-drop-hover"));
+      sourceDrop.addEventListener("drop", async e => {
+        e.preventDefault();
+        sourceDrop.classList.remove("is-drop-hover");
+        const file = e.dataTransfer?.files?.[0];
+        if (file && String(file.type || "").startsWith("image/")) {
+          await importLocalImageFile(file);
+          return;
+        }
+        const draggedUrl = e.dataTransfer?.getData("text/uri-list") || e.dataTransfer?.getData("text/plain") || "";
+        if (draggedUrl && (draggedUrl.startsWith("/api/assets/") || draggedUrl.startsWith("/frontend/") || draggedUrl.startsWith("data:image/"))) {
+          const match = draggedUrl.match(/\/api\/assets\/([a-f0-9]{32})/);
+          await applyNewSource(draggedUrl, "拖入图片", match ? match[1] : "");
+          persistLabsState();
+        }
+      });
+    }
+
+    root.querySelectorAll("[data-lab-cat]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        state.labCategory = btn.dataset.labCat || "all";
+        persistLabsState();
+        const switcher = root.querySelector(".labs-switcher");
+        const visibleLabs = state.labCategory === "all"
+          ? LAB_ITEMS
+          : LAB_ITEMS.filter(item => (item.category || "commercial") === state.labCategory);
+        root.querySelectorAll("[data-lab-cat]").forEach(el => el.setAttribute("aria-pressed", String(el === btn)));
+        if (switcher) {
+          switcher.innerHTML = visibleLabs.map(item => `
+            <button type="button" class="card labs-tab${state.activeLab === item.id ? " is-active" : ""}" data-lab-switch="${item.id}" aria-pressed="${state.activeLab === item.id}">
+              <div class="row-between"><span class="labs-badge">${escapeHtml(item.badge)}</span><span class="labs-tab-arrow" aria-hidden="true">→</span></div>
+              <strong>${escapeHtml(item.title)}</strong>
+              <p class="meta">${escapeHtml(item.desc)}</p>
+            </button>`).join("");
+          bindLabSwitchers(root);
+        }
+      });
+    });
+
+    const headerWrap = root.querySelector("[data-lab-header-wrap]");
+    const toggleHeaderBtn = root.querySelector("[data-lab-toggle-header]");
+    const compactSelect = root.querySelector("[data-lab-compact-select]");
+    const compactBadge = root.querySelector("[data-lab-compact-badge]");
+
+    const syncHeaderCollapsedUi = () => {
+      if (headerWrap) headerWrap.classList.toggle("is-collapsed", !!state.headerCollapsed);
+      if (toggleHeaderBtn) {
+        toggleHeaderBtn.setAttribute("aria-expanded", String(!state.headerCollapsed));
+        toggleHeaderBtn.textContent = state.headerCollapsed
+          ? `📋 展开全部 ${LAB_ITEMS.length} 玩法与源图栏`
+          : "🔼 收起抬头（专注工作台）";
+      }
+    };
+
+    const switchActiveLab = (labId, autoCollapse = false) => {
+      if (!labId) return;
+      if (state.stageFullscreen) {
+        state.stageFullscreen = false;
+        document.body.classList.remove("labs-stage-fs-open");
+      }
+      state.activeLab = labId;
+      if (autoCollapse) state.headerCollapsed = true;
+      persistLabsState();
+      root.querySelectorAll("[data-lab-switch]").forEach(el => {
+        const active = el.dataset.labSwitch === labId;
+        el.classList.toggle("is-active", active);
+        el.setAttribute("aria-pressed", String(active));
+      });
+      if (compactSelect) compactSelect.value = labId;
+      const hit = LAB_ITEMS.find(x => x.id === labId);
+      if (compactBadge && hit) compactBadge.textContent = hit.badge;
+      syncHeaderCollapsedUi();
+      renderStage();
+    };
+
+    toggleHeaderBtn?.addEventListener("click", () => {
+      state.headerCollapsed = !state.headerCollapsed;
+      persistLabsState();
+      syncHeaderCollapsedUi();
+    });
+
+    compactSelect?.addEventListener("change", e => {
+      switchActiveLab(e.target.value, false);
+    });
+
+    const bindLabSwitchers = container => {
+      container.querySelectorAll("[data-lab-switch]").forEach(btn => {
+        btn.addEventListener("click", () => {
+          switchActiveLab(btn.dataset.labSwitch, true);
+        });
+      });
+    };
 
     root.querySelectorAll("[data-lab-pick-url]").forEach(btn => {
       btn.addEventListener("click", () => {
@@ -2993,22 +3635,7 @@
       });
     });
 
-    root.querySelectorAll("[data-lab-switch]").forEach(btn => {
-      btn.addEventListener("click", () => {
-        if (state.stageFullscreen) {
-          state.stageFullscreen = false;
-          document.body.classList.remove("labs-stage-fs-open");
-        }
-        state.activeLab = btn.dataset.labSwitch;
-        persistLabsState();
-        root.querySelectorAll("[data-lab-switch]").forEach(el => {
-          const active = el === btn;
-          el.classList.toggle("is-active", active);
-          el.setAttribute("aria-pressed", String(active));
-        });
-        renderStage();
-      });
-    });
+    bindLabSwitchers(root);
 
     if (!stageKeyBound) {
       stageKeyBound = true;
@@ -3039,20 +3666,597 @@
       });
     }
 
+    const sourceAtBind = state.sourceUrl;
+    const changeAtBind = sourceChange;
+    const resultAtBind = state.charResultUrl;
     Promise.all([
       ensureCatalog(),
-      loadImg(state.sourceUrl).then(img => { state.img = img; }).catch(() => {}),
+      state.img ? null : loadImg(sourceAtBind).then(img => {
+        if (state.sourceUrl === sourceAtBind && sourceChange === changeAtBind) state.img = img;
+      }).catch(() => {}),
       state.charResultUrl && !state.charSlices.length && (state.charMode === "sticker" || (state.charMode === "storyboard" && state.charStoryCount === 9))
-        ? sliceGrid3x3(state.charResultUrl).then(list => { state.charSlices = list; }).catch(() => {})
+        ? sliceGrid3x3(resultAtBind).then(list => { if (state.charResultUrl === resultAtBind) state.charSlices = list; }).catch(() => {})
         : Promise.resolve()
-    ]).then(() => renderStage());
+    ]).then(() => { if (page?.isConnected && sourceChange === changeAtBind) renderStage(); });
+  }
+
+  function unwrapPolishedPrompt(raw) {
+    let text = String(raw || "").trim();
+    if (text.startsWith("{") && text.includes('"prompt"')) {
+      try {
+        const inner = JSON.parse(text);
+        if (inner && typeof inner.prompt === "string" && inner.prompt.trim()) {
+          return inner.prompt.trim();
+        }
+      } catch {
+        const m = text.match(/"prompt"\s*:\s*"([\s\S]*?)"\s*[,}]/);
+        if (m && m[1]) return m[1].replace(/\\n/g, "\n").replace(/\\"/g, '"').trim();
+      }
+    }
+    return text;
+  }
+
+  async function polishPrompt({prompt, scene = "创意视觉生图", imageId = ""}) {
+    const payload = {mode: "prompt-polish", message: String(prompt || "").trim(), scene};
+    if (imageId) payload.imageId = imageId;
+    const res = await fetchStreamPlan(payload, {title: `✨ AI 优化提示词（${scene.slice(0, 12)}）`});
+    const plan = res?.plan || res || {};
+    return {prompt: unwrapPolishedPrompt(plan.prompt), tips: String(plan.tips || "").trim()};
+  }
+
+  function openAssetPickerModal({title = "从素材库与成品选图", onPick} = {}) {
+    let dlg = document.getElementById("labs-asset-picker-dialog");
+    if (!dlg) {
+      dlg = document.createElement("dialog");
+      dlg.id = "labs-asset-picker-dialog";
+      dlg.className = "labs-asset-picker-dialog";
+      document.body.appendChild(dlg);
+    }
+    let query = "";
+    let tab = "all";
+    const gatherItems = () => {
+      const userAssets = (assetsProvider() || [])
+        .filter(f => f && String(f.mime || "").startsWith("image/"))
+        .map(f => ({url: `/api/assets/${encodeURIComponent(f.id)}`, name: f.name || "我的素材", assetId: f.id, group: "mine"}));
+      const generated = collectAllPageGeneratedImages()
+        .map(it => {
+          const m = String(it.url || "").match(/\/api\/assets\/([a-f0-9]{32})/);
+          return {url: it.url, name: it.name || "本页成品", assetId: m ? m[1] : "", group: "gen"};
+        });
+      const samples = BUILTIN_SAMPLES.map(s => ({url: s.url, name: s.name, assetId: "", group: "sample"}));
+      return [...userAssets, ...generated, ...samples];
+    };
+
+    const draw = () => {
+      const all = gatherItems();
+      const q = query.trim().toLowerCase();
+      const seen = new Set();
+      const filtered = all.filter(it => {
+        if (!it.url || seen.has(it.url) || (tab !== "all" && it.group !== tab) || !it.name.toLowerCase().includes(q)) return false;
+        seen.add(it.url);
+        return true;
+      });
+      const gridHtml = filtered.length ? filtered.map((it, idx) => `
+        <button type="button" class="labs-picker-card" data-picker-idx="${idx}" title="${escapeHtml(it.name)}">
+          <img src="${escapeHtml(it.url)}" alt="" loading="lazy">
+          <span>${escapeHtml(it.name)}</span>
+        </button>`).join("") : '<p class="meta">暂无匹配图片。</p>';
+      let grid = dlg.querySelector(".labs-picker-grid");
+      if (!grid) {
+        dlg.innerHTML = `
+        <div class="labs-picker-shell">
+          <header class="labs-picker-head row-between">
+            <strong>📂 ${escapeHtml(title)}</strong>
+            <button type="button" class="btn btn-ghost" data-picker-close aria-label="关闭">×</button>
+          </header>
+          <div class="labs-picker-tools">
+            <input class="input" type="search" placeholder="搜索图片名称…" value="${escapeHtml(query)}" data-picker-search>
+            <div class="labs-pill-row">
+              <button type="button" class="btn btn-secondary labs-mini-btn" data-picker-tab="all" aria-pressed="${tab === "all"}">全部 (${new Set(all.map(it => it.url)).size})</button>
+              <button type="button" class="btn btn-secondary labs-mini-btn" data-picker-tab="mine" aria-pressed="${tab === "mine"}">我的素材</button>
+              <button type="button" class="btn btn-secondary labs-mini-btn" data-picker-tab="gen" aria-pressed="${tab === "gen"}">本页成品</button>
+              <button type="button" class="btn btn-secondary labs-mini-btn" data-picker-tab="sample" aria-pressed="${tab === "sample"}">内置样图</button>
+            </div>
+            <label class="btn btn-primary labs-mini-btn labs-upload-btn">
+              本地上传
+              <input type="file" accept="image/*" hidden data-picker-file>
+            </label>
+          </div>
+          <div class="labs-picker-grid"></div>
+        </div>`;
+        grid = dlg.querySelector(".labs-picker-grid");
+        dlg.querySelector("[data-picker-close]").onclick = () => dlg.close();
+        dlg.querySelector("[data-picker-search]").oninput = e => { query = e.target.value; draw(); };
+        dlg.querySelectorAll("[data-picker-tab]").forEach(btn => {
+          btn.onclick = () => { tab = btn.dataset.pickerTab; draw(); };
+        });
+        dlg.querySelector("[data-picker-file]").onchange = async e => {
+          const file = e.target.files?.[0];
+          if (!file) return;
+          dlg.close();
+          const uploaded = await coreApi.importLocalImageFile(file);
+          if (uploaded) onPick?.(uploaded);
+        };
+      }
+      dlg.querySelectorAll("[data-picker-tab]").forEach(btn => {
+        btn.setAttribute("aria-pressed", String(btn.dataset.pickerTab === tab));
+      });
+      grid.innerHTML = gridHtml;
+      grid.onclick = e => {
+        const btn = e.target.closest("[data-picker-idx]");
+        if (!btn) return;
+        dlg.close();
+        onPick?.(filtered[Number(btn.dataset.pickerIdx)]);
+      };
+    };
+
+    dlg.replaceChildren();
+    draw();
+    if (!dlg.open) dlg.showModal();
+  }
+
+  let pasteListenerBound = false;
+  if (typeof document !== "undefined" && !pasteListenerBound) {
+    pasteListenerBound = true;
+    document.addEventListener("paste", async e => {
+      if (!mountedRoot) return;
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      let imgFile = null;
+      for (const item of items) {
+        if (item.kind === "file" && String(item.type || "").startsWith("image/")) {
+          imgFile = item.getAsFile();
+          break;
+        }
+      }
+      if (!imgFile) return;
+      e.preventDefault();
+      const activeMod = EXTERNAL_MODULES.get(state.activeLab);
+      if (activeMod && typeof activeMod.onPasteImage === "function") {
+        try {
+          const handled = await activeMod.onPasteImage(imgFile);
+          if (handled) return;
+        } catch {}
+      }
+      await coreApi.importLocalImageFile(imgFile);
+      const toast = document.getElementById("toast");
+      if (toast) {
+        toast.textContent = "已从剪贴板粘贴图片为当前创意源图 ✓";
+        toast.hidden = false;
+        setTimeout(() => { toast.hidden = true; }, 2200);
+      }
+    });
+  }
+
+  // 全局非阻塞异步并发任务管理器（所有创意玩法共享）
+  const asyncTaskQueue = [];
+  let asyncTaskSeq = 0;
+
+  function showQuickToast(msg) {
+    const toast = document.getElementById("toast");
+    if (!toast || !msg) return;
+    toast.textContent = msg;
+    toast.hidden = false;
+    clearTimeout(toast._labsTimer);
+    toast._labsTimer = setTimeout(() => { toast.hidden = true; }, 2600);
+  }
+
+  // 全局右下角固定悬浮生图动画 HUD + AI 实时流式打字机面板 + 醒目成功/错误通知系统
+  const floatingNotices = [];
+  const activeStreams = [];
+  let floatingNoticeSeq = 0;
+  let streamSeq = 0;
+
+  function ensureFloatingHudEl() {
+    if (typeof document === "undefined") return null;
+    let el = document.getElementById("labs-floating-hud");
+    if (!el) {
+      el = document.createElement("div");
+      el.id = "labs-floating-hud";
+      el.className = "labs-floating-hud";
+      document.body.appendChild(el);
+    }
+    return el;
+  }
+
+  function renderFloatingHud() {
+    const el = ensureFloatingHudEl();
+    if (!el) return;
+    const running = asyncTaskQueue.filter(t => t.status === "running");
+    if (!running.length && !activeStreams.length && !floatingNotices.length) {
+      el.innerHTML = "";
+      return;
+    }
+
+    const parts = [];
+    activeStreams.slice(0, 2).forEach(st => {
+      const snippet = st.text ? st.text.slice(-360) : st.stageText;
+      parts.push(`
+        <div class="labs-floating-card is-running">
+          <div class="labs-floating-head">
+            <span class="labs-floating-title">
+              <span class="labs-async-dot"></span>
+              ${escapeHtml(st.title)}
+            </span>
+            <span class="labs-async-pill-time" data-live-timer="${st.startAt}">${((performance.now() - st.startAt) / 1000).toFixed(1)}s</span>
+          </div>
+          <div class="labs-stream-preview" data-stream-box="${escapeHtml(st.id)}">${escapeHtml(snippet)}<span class="labs-stream-cursor"></span></div>
+        </div>`);
+    });
+    if (running.length) {
+      parts.push(`
+        <div class="labs-floating-card is-running">
+          <div class="labs-floating-head">
+            <span class="labs-floating-title">
+              <span class="labs-async-dot"></span>
+              ⚡ AI 正在后台创作（${running.length} 项并行中）
+            </span>
+            <span class="meta" style="font-size:11px">可随时继续操作</span>
+          </div>
+          <div class="labs-floating-rows">
+            ${running.slice(0, 4).map(t => `
+              <div class="labs-floating-task">
+                <span class="labs-floating-task-left">
+                  <span class="labs-async-spin"></span>
+                  <span>${escapeHtml(t.label)}</span>
+                </span>
+                <span class="labs-async-pill-time" data-live-timer="${t.startAt}">${((performance.now() - t.startAt) / 1000).toFixed(1)}s</span>
+              </div>`).join("")}
+            ${running.length > 4 ? `<span class="meta" style="font-size:11px">另有 ${running.length - 4} 项任务正在队列中…</span>` : ""}
+          </div>
+        </div>`);
+    }
+
+    floatingNotices.forEach(n => {
+      if (n.kind === "error") {
+        parts.push(`
+          <div class="labs-floating-card is-error" role="alert">
+            <div class="labs-floating-head">
+              <span class="labs-floating-title" style="color:#ff9ba3">⚠️ ${escapeHtml(n.title)}</span>
+              <button type="button" class="labs-floating-close" data-hud-dismiss="${escapeHtml(n.id)}" aria-label="关闭">×</button>
+            </div>
+            <div style="font-size:12px;line-height:1.5;color:#ffd8dc">${escapeHtml(n.detail)}</div>
+          </div>`);
+      } else {
+        parts.push(`
+          <div class="labs-floating-card is-success">
+            <div class="labs-floating-head">
+              <span class="labs-floating-title" style="color:#8bf4d8">✅ ${escapeHtml(n.title)}</span>
+              <button type="button" class="labs-floating-close" data-hud-dismiss="${escapeHtml(n.id)}" aria-label="关闭">×</button>
+            </div>
+            <div class="labs-floating-thumb-row" ${n.url ? `data-hud-open-url="${escapeHtml(n.url)}" data-hud-open-name="${escapeHtml(n.title)}"` : ""}>
+              ${n.url ? `<img src="${escapeHtml(n.url)}" alt="">` : ""}
+              <div style="font-size:12px;line-height:1.45;color:#d8f8ee">${escapeHtml(n.detail)}</div>
+            </div>
+          </div>`);
+      }
+    });
+
+    el.innerHTML = parts.join("");
+    el.querySelectorAll("[data-hud-dismiss]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const idx = floatingNotices.findIndex(x => x.id === btn.dataset.hudDismiss);
+        if (idx >= 0) {
+          clearTimeout(floatingNotices[idx].timer);
+          floatingNotices.splice(idx, 1);
+          renderFloatingHud();
+        }
+      });
+    });
+    el.querySelectorAll("[data-hud-open-url]").forEach(row => {
+      row.addEventListener("click", () => {
+        openLightbox(row.dataset.hudOpenUrl, row.dataset.hudOpenName || "生成作品");
+      });
+    });
+  }
+
+  function pushFloatingNotice({kind = "success", title = "", detail = "", url = "", ttlMs = 6000}) {
+    const id = `hn-${++floatingNoticeSeq}`;
+    const item = {id, kind, title, detail, url, timer: 0};
+    floatingNotices.unshift(item);
+    if (floatingNotices.length > 3) {
+      const removed = floatingNotices.pop();
+      if (removed) clearTimeout(removed.timer);
+    }
+    item.timer = setTimeout(() => {
+      const idx = floatingNotices.findIndex(x => x.id === id);
+      if (idx >= 0) {
+        floatingNotices.splice(idx, 1);
+        renderFloatingHud();
+      }
+    }, ttlMs);
+    renderFloatingHud();
+  }
+
+  const asyncTasks = {
+    start({labId, label, meta = null} = {}) {
+      const id = `at-${++asyncTaskSeq}-${Date.now().toString(36)}`;
+      const item = {
+        id,
+        labId: labId || state.activeLab || "general",
+        label: String(label || "异步生图任务").trim(),
+        meta,
+        startAt: performance.now(),
+        elapsedSec: 0,
+        status: "running", // running | done | error
+        url: "",
+        error: ""
+      };
+      asyncTaskQueue.unshift(item);
+      if (asyncTaskQueue.length > 36) {
+        const idx = asyncTaskQueue.findLastIndex(x => x.status !== "running");
+        if (idx >= 0) asyncTaskQueue.splice(idx, 1);
+      }
+      renderFloatingHud();
+      return {
+        id,
+        item,
+        finish(url = "", extraMeta = null) {
+          item.status = "done";
+          item.url = url || "";
+          item.elapsedSec = Number(((performance.now() - item.startAt) / 1000).toFixed(1));
+          if (extraMeta && typeof extraMeta === "object") {
+            item.meta = {...(item.meta || {}), ...extraMeta};
+          }
+          showQuickToast(`✅ 「${item.label}」已在后台生成完成（${item.elapsedSec}s）`);
+          pushFloatingNotice({
+            kind: "success",
+            title: `生成完成（${item.elapsedSec}s）`,
+            detail: `「${item.label}」已就绪，点击此处可立即放大查看！`,
+            url: item.url,
+            ttlMs: 5500
+          });
+        },
+        fail(errMsg = "生成失败") {
+          item.status = "error";
+          item.error = String(errMsg || "生成失败");
+          item.elapsedSec = Number(((performance.now() - item.startAt) / 1000).toFixed(1));
+          pushFloatingNotice({
+            kind: "error",
+            title: `「${item.label}」生成失败`,
+            detail: item.error,
+            ttlMs: 9500
+          });
+        }
+      };
+    },
+    list(labId = "") {
+      const items = labId ? asyncTaskQueue.filter(t => t.labId === labId) : asyncTaskQueue;
+      return items.slice(0, 10);
+    },
+    countRunning(labId = "") {
+      return asyncTaskQueue.filter(t => t.status === "running" && (!labId || t.labId === labId)).length;
+    },
+    clearFinished(labId = "") {
+      for (let i = asyncTaskQueue.length - 1; i >= 0; i--) {
+        const t = asyncTaskQueue[i];
+        if (t.status !== "running" && (!labId || t.labId === labId)) {
+          asyncTaskQueue.splice(i, 1);
+        }
+      }
+    },
+    renderBar(labId = "") {
+      const items = asyncTasks.list(labId);
+      if (!items.length) return "";
+      const runningCount = items.filter(t => t.status === "running").length;
+      const doneCount = items.filter(t => t.status !== "running").length;
+      return `
+        <div class="labs-async-dock" data-async-dock="${escapeHtml(labId)}">
+          <div class="labs-async-dock-head">
+            <span class="labs-async-dock-title">
+              ${runningCount ? `<span class="labs-async-dot"></span>` : ""}
+              ${runningCount
+                ? `⚡ 异步并发队列：${runningCount} 项正在后台生成（可直接修改参数或继续发起下一张，无需等待）`
+                : `✅ 最近异步生成记录（${doneCount} 项，点击缩略图随时切换或放大查看）`}
+            </span>
+            ${doneCount ? `<button type="button" class="btn btn-ghost labs-mini-btn" data-async-clear="${escapeHtml(labId)}">清空已完成</button>` : ""}
+          </div>
+          <div class="labs-async-list">
+            ${items.map(t => {
+              if (t.status === "running") {
+                const sec = ((performance.now() - t.startAt) / 1000).toFixed(1);
+                return `
+                  <span class="labs-async-pill is-running" title="${escapeHtml(t.label)} 正在后台生成中">
+                    <span class="labs-async-spin"></span>
+                    <span class="labs-async-pill-text">${escapeHtml(t.label)}</span>
+                    <span class="labs-async-pill-time" data-live-timer="${t.startAt}">${sec}s</span>
+                  </span>`;
+              }
+              if (t.status === "done") {
+                return `
+                  <button type="button" class="labs-async-pill is-done" data-async-pick="${escapeHtml(t.id)}" title="点击查看「${escapeHtml(t.label)}」">
+                    ${t.url ? `<img src="${escapeHtml(t.url)}" alt="">` : `<span>✓</span>`}
+                    <span class="labs-async-pill-text">${escapeHtml(t.label)}</span>
+                    <span class="labs-async-pill-time">${t.elapsedSec}s ✓</span>
+                  </button>`;
+              }
+              return `
+                <span class="labs-async-pill is-error" title="${escapeHtml(t.error)}">
+                  <span>⚠</span>
+                  <span class="labs-async-pill-text">${escapeHtml(t.label)}：${escapeHtml(t.error.slice(0, 24))}</span>
+                </span>`;
+            }).join("")}
+          </div>
+        </div>`;
+    },
+    bindBar(host, labId = "", onPick = null) {
+      if (!host) return;
+      host.querySelector(`[data-async-clear="${labId}"]`)?.addEventListener("click", () => {
+        asyncTasks.clearFinished(labId);
+        renderStage();
+      });
+      host.querySelectorAll("[data-async-pick]").forEach(btn => {
+        btn.addEventListener("click", () => {
+          const item = asyncTaskQueue.find(x => x.id === btn.dataset.asyncPick);
+          if (!item || !item.url) return;
+          if (typeof onPick === "function") {
+            onPick(item);
+          } else {
+            openLightbox(item.url, item.label);
+          }
+        });
+      });
+    }
+  };
+
+  function fetchStreamPlan(payload, options) {
+    return sendPlan(payload, body => readStreamPlan(body, options));
+  }
+
+  async function readStreamPlan(payload, {title = "🤖 AI 正在实时分析输出", onDelta = null} = {}) {
+    const id = `st-${++streamSeq}`;
+    const entry = {
+      id,
+      title,
+      stageText: "🌐 正在连接模型并准备实时流式输出…",
+      text: "",
+      startAt: performance.now()
+    };
+    activeStreams.unshift(entry);
+    renderFloatingHud();
+
+    let paint = 0;
+    const updateDomText = () => {
+      paint = 0;
+      const box = document.querySelector(`[data-stream-box="${id}"]`);
+      if (box) {
+        const snippet = entry.text ? entry.text.slice(-420) : entry.stageText;
+        box.innerHTML = `${escapeHtml(snippet)}<span class="labs-stream-cursor"></span>`;
+        box.scrollTop = box.scrollHeight;
+      }
+    };
+    const queuePaint = () => { if (!paint) paint = requestAnimationFrame(updateDomText); };
+
+    try {
+      const response = await fetch("/api/labs/plan", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: {
+          "Content-Type": "application/json",
+          "Accept": "application/x-ndjson, application/json"
+        },
+        body: JSON.stringify(payload || {})
+      });
+      const contentType = String(response.headers.get("content-type") || "").toLowerCase();
+
+      if (!response.ok) {
+        let errMsg = `请求失败 (${response.status})`;
+        try {
+          const errJson = await response.json();
+          if (errJson?.error) errMsg = errJson.error;
+        } catch {}
+        throw Object.assign(new Error(errMsg), {status: response.status});
+      }
+
+      if (!contentType.includes("ndjson") || !response.body) {
+        return await response.json();
+      }
+
+      let finalResult = null;
+      await workspaceCommercial.readStream(response, evt => {
+        if (evt.type === "started") {
+          entry.stageText = evt.research ? "🌐 正在整理检索资料…" : "✍️ 模型正在回复…";
+          queuePaint();
+        } else if (evt.type === "delta" && evt.text) {
+          entry.text += evt.text;
+          queuePaint();
+          onDelta?.(evt.text, entry.text);
+        } else if (evt.type === "error") {
+          throw Object.assign(new Error(evt.message || "AI 输出失败"), {status: evt.status});
+        } else if (evt.type === "done") finalResult = evt.result;
+      });
+      if (!finalResult) throw new Error("模型回执中断，请用相同参数核对原提交。");
+      return finalResult;
+    } catch (err) {
+      pushFloatingNotice({
+        kind: "error",
+        title: `${title} 失败`,
+        detail: err?.message || "请求失败，请检查网络或模型配置",
+        ttlMs: 8500
+      });
+      throw err;
+    } finally {
+      if (paint) cancelAnimationFrame(paint);
+      const idx = activeStreams.findIndex(x => x.id === id);
+      if (idx >= 0) activeStreams.splice(idx, 1);
+      renderFloatingHud();
+    }
+  }
+
+  const coreApi = {
+    state,
+    asyncTasks,
+    fetchStreamPlan,
+    getAssets: () => (assetsProvider() || []).filter(f => f && String(f.mime || "").startsWith("image/")).map(f => ({
+      id: f.id, name: f.name || "我的素材", mime: f.mime, url: `/api/assets/${encodeURIComponent(f.id)}`
+    })),
+    escapeHtml,
+    formatPoints,
+    sanitizeName,
+    roundRectPath,
+    openLightbox,
+    loadImg,
+    downloadDataUrl,
+    downloadUrlsAsZip,
+    buildZipBlob,
+    triggerBlobDownload,
+    fetchJson,
+    polishPrompt,
+    openAssetPickerModal,
+    ensureCatalog,
+    getSelectedModel,
+    uploadCanvasToAsset,
+    ensureImageUploadedToAsset,
+    submitAiImageJobs,
+    pollJobUntilDone,
+    renderModelSelectHtml,
+    renderGeneratingOverlay,
+    bindModelSelect,
+    bindZoomTriggers,
+    applyNewSource,
+    importLocalImageFile: async () => null,
+    renderStage,
+    persistLabsState,
+    pickRecorderFormat,
+    recordCanvasAnimation
+  };
+
+  function registerModule(mod) {
+    if (!mod || !mod.id) return;
+    EXTERNAL_MODULES.set(mod.id, mod);
+    const meta = {
+      id: mod.id,
+      category: mod.category || "magic",
+      badge: mod.badge || "新玩法",
+      title: mod.title || mod.id,
+      desc: mod.desc || ""
+    };
+    const idx = LAB_ITEMS.findIndex(x => x.id === mod.id);
+    if (idx >= 0) LAB_ITEMS[idx] = meta;
+    else if (mod.priority === "top") LAB_ITEMS.unshift(meta);
+    else LAB_ITEMS.push(meta);
+
+    if (typeof mod.init === "function") {
+      try { mod.init(coreApi); } catch {}
+    }
+    if (cachedExtPersist && cachedExtPersist[mod.id] && typeof mod.hydratePersistData === "function") {
+      try { mod.hydratePersistData(cachedExtPersist[mod.id]); } catch {}
+    }
   }
 
   window.CreativeLabs = {
+    ownerId,
+    hasModule: id => EXTERNAL_MODULES.has(id),
     view,
     bind,
+    registerModule,
+    core: coreApi,
     unmount: () => {
       stopTickLoop();
+      if (typeof activeExternalUnmount === "function") {
+        try { activeExternalUnmount(); } catch {}
+        activeExternalUnmount = null;
+      }
       if (state.stageFullscreen) {
         state.stageFullscreen = false;
         document.body.classList.remove("labs-stage-fs-open");

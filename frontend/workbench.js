@@ -489,6 +489,7 @@ async function applyJobs(result, owner) {
   live.allJobs = jobs;
   live.jobs = jobs.filter(job => !job.hidden);
   window.Studio3D?.updateTasksPill?.(live.allJobs);
+  if (typeof syncPosterBatchQueue === "function") syncPosterBatchQueue(live.allJobs);
   const detail = document.querySelector("#job-detail-dialog");
   if (detail.open && detail.dataset.jobId) {
     const fresh = records.get(detail.dataset.jobId);

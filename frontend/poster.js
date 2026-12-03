@@ -15,8 +15,18 @@ const posterFormats = [
   {id: "print", name: "A4 竖版", sceneName: "A4 印刷海报", tag: "线下打印", width: 2480, height: 3508, ratio: "A4", layout: "bottom", group: "campaign", scene: "高精印刷级平面海报排版，完整主体与宏大场景层次，四边留出印刷裁切安全区"}
 ];
 
-const posterReferenceSlots = ["poster-reference", "poster-reference2", "poster-reference3"];
+const posterReferenceSlots = [
+  "poster-reference",
+  ...Array.from({length: 10}, (_, index) => `poster-reference${index + 2}`)
+];
 const posterReferenceTargets = ["poster-product", ...posterReferenceSlots];
+const POSTER_MAX_REFERENCES = posterReferenceTargets.length;
+const POSTER_BATCH_CONCURRENCY = 3;
+const posterBatchStrategies = [
+  {id: "explore", name: "AI 智能多维探索", desc: "自动拆解不同营销视角、构图与画风，适合发散比稿"},
+  {id: "styles", name: "同文案 · 多风格", desc: "核心文案一致，一次性对比多种商业视觉风格"},
+  {id: "selling_points", name: "同风格 · 多卖点", desc: "视觉风格统一，每张聚焦不同功能/页面/卖点"}
+];
 const posterCopyArea = {top: "上方", bottom: "下方", left: "左侧"};
 
 const posterPresets = {
@@ -178,16 +188,20 @@ function posterPresetFor(poster, format) {
 function posterReferenceInstructions(imageIds, extraIds = {}) {
   const productId = ui.file["poster-product"]?.id;
   const basePosterId = extraIds.basePosterId || "";
+  const isBatch = Boolean(extraIds.isBatch);
   return imageIds.map((id, index) => {
-    if (id === productId) {
-      return `参考图 ${index + 1} 是唯一的产品主体外观依据。必须精准保持产品轮廓、比例、结构、材质、颜色和固有标识，不扭曲变形；但要把它自然融入充满商业氛围的完整海报场景与立体布光中。`;
-    }
     if (basePosterId && id === basePosterId) {
       return extraIds.kind === "extend"
         ? `参考图 ${index + 1} 是已定稿的主海报视觉基准。请严格延续它的色彩基调、光影氛围、版式气质与字体风格，并按新画幅比例重新构图（绝不机械拉伸或裁切）。`
         : `参考图 ${index + 1} 是当前待优化的海报原稿。请保留其优良主体与构图基础，重点落实用户的具体改进要求，显著提升设计精致度。`;
     }
-    return `参考图 ${index + 1} 用作配色、灯光、构图或氛围灵感参考，不替换主商品。`;
+    if (isBatch) {
+      return `参考图 ${index + 1} 是用户提供的真实产品/界面素材（序号 ${index + 1}）。请精准还原图中的产品外观、界面内容与关键元素，不扭曲变形、不编造不存在的界面文字，按策划指令将其自然融入海报构图中。`;
+    }
+    if (id === productId) {
+      return `参考图 ${index + 1} 是核心产品主体外观依据。必须精准保持产品轮廓、比例、结构、材质、颜色和固有标识，不扭曲变形；将其自然融入充满商业氛围的完整海报场景与立体布光中。`;
+    }
+    return `参考图 ${index + 1} 是补充产品角度/界面截图或视觉参考素材，请结合产品主体自然融合呈现，保持真实细节与风格协调。`;
   });
 }
 
@@ -396,7 +410,7 @@ function posterGallery(formats, onlyApproved = false) {
     const elapsed = isActive && Number.isFinite(job.created) ? Math.max(0, Math.floor(Date.now() / 1000) - job.created) : 0;
     const prog = isActive ? (typeof posterProgressInfo === "function" ? posterProgressInfo(elapsed, job.status) : {pct: 25, stage: "正在生成…"}) : null;
     return `<article class="poster-result${isActive ? " is-generating" : ""}" data-poster-result="${format.id}" data-result-key="${esc(key)}" data-focused="${isFocused}" data-approved="${Boolean(approved)}">
-    <div class="poster-result-image">
+    <div class="poster-result-image"${asset ? ` draggable="true" data-studio-asset="${esc(asset.id)}" title="右键可复制图片；拖动到左侧可作为参考图"` : ""}>
       ${asset ? `<span class="meta poster-preview-pending" role="status">正在准备预览…</span><div data-poster-art="${format.id}" data-asset="${esc(asset.id)}">${posterArtwork(format, asset)}</div>` :
         `<div class="poster-gen-canvas">
           <div class="poster-gen-aurora" aria-hidden="true"></div>
@@ -739,7 +753,7 @@ function posterFocusStage(poster, visibleResults, submitting, languageBusy) {
 
       <div class="poster-focus-viewport">
         ${focused.asset
-          ? `<span class="meta poster-preview-pending" role="status">正在加载高清预览…</span><div class="poster-focus-art" data-poster-art="${focused.format.id}" data-asset="${esc(focused.asset.id)}">${posterArtwork(focused.format, focused.asset)}</div>`
+          ? `<span class="meta poster-preview-pending" role="status">正在加载高清预览…</span><div class="poster-focus-art" draggable="true" data-studio-asset="${esc(focused.asset.id)}" data-poster-art="${focused.format.id}" data-asset="${esc(focused.asset.id)}" title="右键可复制图片；按住可拖动到左侧作为参考图">${posterArtwork(focused.format, focused.asset)}</div>`
           : `<div class="poster-gen-canvas is-hero">
               <div class="poster-gen-aurora" aria-hidden="true"></div>
               <div class="poster-gen-scanline" aria-hidden="true"></div>
@@ -782,7 +796,7 @@ function posterFocusStage(poster, visibleResults, submitting, languageBusy) {
           const isCurrent = item.key === focused.key;
           const itemApproved = isPosterResultApproved(item, poster);
           const itemActive = Boolean(item.job && activeJob(item.job));
-          return `<button type="button" class="poster-thumb-card${isCurrent ? " is-current" : ""}${itemApproved ? " is-approved" : ""}${itemActive ? " is-generating" : ""}" data-action="poster-focus" data-value="${esc(item.key)}" aria-selected="${isCurrent}">
+          return `<button type="button" class="poster-thumb-card${isCurrent ? " is-current" : ""}${itemApproved ? " is-approved" : ""}${itemActive ? " is-generating" : ""}" data-action="poster-focus" data-value="${esc(item.key)}" aria-selected="${isCurrent}"${item.asset ? ` draggable="true" data-studio-asset="${esc(item.asset.id)}" title="点击切换，拖动到左侧可设为参考图"` : ""}>
             <div class="poster-thumb-media">
               ${item.asset ? `<div data-poster-art="${item.format.id}" data-asset="${esc(item.asset.id)}">${posterArtwork(item.format, item.asset)}</div>` :
                 `<div class="poster-thumb-pending"><div class="poster-gen-aurora"></div><div class="poster-gen-orb is-xs"></div><span>生成中</span></div>`}
@@ -805,8 +819,8 @@ function posterQuickCreatorForm(poster, count, primaryFormat, textMode, styleCar
 
   return `<div class="stack poster-form-sections">
     <section class="poster-step-card">
-      <div class="poster-step-title"><span class="poster-step-num">1</span><h3>产品主图 <small class="meta">上传后自动锁外观</small></h3></div>
-      ${posterUpload("poster-product", "产品主图", "拖入、粘贴或点击上传商品照", true)}
+      <div class="poster-step-title"><span class="poster-step-num">1</span><h3>产品与参考素材 <small class="meta">支持多图，AI 自动识图</small></h3></div>
+      ${posterRefPool(true)}
     </section>
 
     <section class="poster-step-card">
@@ -863,9 +877,8 @@ function posterQuickCreatorForm(poster, count, primaryFormat, textMode, styleCar
     </section>
 
     <details class="poster-collapse poster-advanced-box"${poster.advancedOpen ? " open" : ""}>
-      <summary><span>高级设置</span><small class="meta">${currentModel ? `${esc(currentModel.name)}` : "模型/风格参考/Logo"}</small></summary>
+      <summary><span>高级设置</span><small class="meta">${currentModel ? `${esc(currentModel.name)}` : "模型/排版/Logo"}</small></summary>
       <div class="stack poster-collapse-body">
-        ${posterUpload("poster-reference", "风格参考图（最多 3 张）", "仅参考色调光影，不替换主商品", true)}
         ${modelSelect("poster-model", "image", modelCap, poster.model, "生图模型")}
         <label class="field">文字排版模式<select class="input" data-field="poster-text-mode-select">
           <option value="ai"${textMode === "ai" ? " selected" : ""}>AI 原生商业排版（推荐，画面内容丰富）</option>
@@ -888,14 +901,19 @@ function posterView() {
   const approvedResults = completed.filter(item => isPosterResultApproved(item, poster));
   const uniqueFormatsCount = new Set(completed.map(item => item.format.id)).size;
   const tab = poster.previewTab || "results";
-  const effectiveTab = (tab === "reference" || tab === "approved" || tab === "results") ? tab : "results";
-  const count = new Set(posterReferenceTargets.map(target => ui.file[target]?.id || ui.file[target]?.url).filter(Boolean)).size;
+  const batch = posterBatchState(poster);
+  const hasBatchCards = batch.cards.length > 0;
   const advisor = poster.mode === "advisor";
-  const canGenerate = !advisor || poster.proposal?.promptVersion === 2;
+  const effectiveTab = (tab === "batch" && (advisor || hasBatchCards))
+    ? "batch"
+    : (tab === "reference" || tab === "approved" || tab === "results")
+      ? tab
+      : (advisor ? "batch" : "results");
+  const count = new Set(posterReferenceTargets.map(target => ui.file[target]?.id || ui.file[target]?.url).filter(Boolean)).size;
   const activeJobs = activePosterJobs();
   const submittingSince = live.imageSubmissions.get("poster");
   const submitting = pending.has("poster");
-  const languageBusy = pending.has("poster-advisor");
+  const languageBusy = pending.has("poster-advisor") || pending.has("poster-batch-plan");
   const textMode = posterTextMode(poster);
   const styleCard = posterStyleCard(poster);
   const batchCount = posterBatchCount(poster);
@@ -904,7 +922,9 @@ function posterView() {
   const baseForExtend = posterResult(poster.extendSourceKey) || posterResolveFocus(completed, poster);
   const modelCap = count > 1 ? "multiReference" : count ? "reference" : "generate";
   const currentModel = modelFor("image", modelCap, poster.model).selected;
-  const estGenerateCost = currentModel ? points(currentModel.price * (advisor ? Math.max(1, selectedPosterFormats().length || 1) : batchCount)) : "";
+  const selectedBatchCards = batch.cards.filter(card => card.selected !== false);
+  const batchQueueStats = posterBatchQueueStats(poster);
+  const estGenerateCost = currentModel ? points(currentModel.price * (advisor ? Math.max(1, selectedBatchCards.length) : batchCount)) : "";
 
   return page("海报工作台", `<div class="poster-topbar">
     <div id="poster-project-controls" class="poster-project-controls">${workspaceProjects.posterHistory()}</div>
@@ -915,24 +935,31 @@ function posterView() {
       <div class="poster-creator-header">
         <div class="poster-mode-tabs" role="tablist" aria-label="创作方式">
           <button type="button" role="tab" data-action="poster-mode" data-value="manual" aria-selected="${!advisor}" aria-pressed="${!advisor}">⚡ 快速创作</button>
-          <button type="button" role="tab" data-action="poster-mode" data-value="advisor" aria-selected="${advisor}" aria-pressed="${advisor}">💬 AI 策划对话</button>
+          <button type="button" role="tab" data-action="poster-mode" data-value="advisor" aria-selected="${advisor}" aria-pressed="${advisor}">✨ AI 套图策划</button>
         </div>
       </div>
 
       <div class="poster-control-fields" data-poster-scroll="controls">
         ${advisor
-          ? `<div class="stack">
-              ${posterUpload("poster-product", "产品主图（选填）", "上传后 AI 策划会结合产品外观出方案", true)}
-              ${posterAdvisorView(poster)}
-            </div>`
+          ? posterBatchPlannerPanel(poster, batch, count, languageBusy)
           : posterQuickCreatorForm(poster, count, primaryFormat, textMode, styleCard, batchCount)}
       </div>
 
       <div class="poster-output poster-creator-footer">
-        ${advisor && !canGenerate
-          ? '<p class="meta">先与 AI 沟通需求并点击「整理出图方案」，即可生成。</p>'
+        ${advisor
+          ? (hasBatchCards
+            ? `<button type="button" class="btn btn-primary poster-generate-cta${batchQueueStats.activeCount || batchQueueStats.queuedCount ? " is-busy" : ""}" data-action="poster-batch-run" ${!selectedBatchCards.length || languageBusy || batchQueueStats.activeCount || batchQueueStats.queuedCount ? "disabled" : ""}>
+                <span>${batchQueueStats.activeCount || batchQueueStats.queuedCount
+                  ? `生成队列运行中（${batchQueueStats.activeCount} 进行 / ${batchQueueStats.queuedCount} 排队）`
+                  : `🚀 一键生成选中方案（${selectedBatchCards.length} 张）`}</span>
+                ${estGenerateCost && !(batchQueueStats.activeCount || batchQueueStats.queuedCount) ? `<small>约 ${estGenerateCost} 积分</small>` : ""}
+              </button>`
+            : `<button type="button" class="btn btn-primary poster-generate-cta${languageBusy ? " is-busy" : ""}" data-action="poster-batch-plan" ${languageBusy ? "disabled" : ""}>
+                <span>${languageBusy ? "AI 正在批量策划方案…" : `✨ AI 批量策划（${batch.count} 套方案）`}</span>
+                <small>先出提案卡片，审核后再出图</small>
+              </button>`)
           : `<button type="button" class="btn btn-primary poster-generate-cta${activeJobs.length || submitting ? " is-busy" : ""}" data-action="poster-generate-master" ${submitting || languageBusy ? "disabled" : ""}>
-              <span>${submitting ? "正在提交任务…" : advisor ? "确认方案并生成海报" : `✨ 生成主海报（${batchCount} 张）`}</span>
+              <span>${submitting ? "正在提交任务…" : `✨ 生成主海报（${batchCount} 张）`}</span>
               ${estGenerateCost ? `<small>约 ${estGenerateCost} 积分</small>` : ""}
             </button>`}
       </div>
@@ -941,12 +968,13 @@ function posterView() {
     <section class="card poster-stage poster-workspace-pane">
       <div class="poster-stage-toolbar">
         <div class="row poster-stage-switch" role="tablist" aria-label="画布视图">
+          ${advisor || hasBatchCards ? button(`✨ 套图提案${hasBatchCards ? ` (${batch.cards.length})` : ""}`, "poster-tab", "batch", effectiveTab === "batch" ? "secondary" : "ghost", `aria-pressed="${effectiveTab === "batch"}"`) : ""}
           ${button(`作品画廊 ${results.length}`, "poster-tab", "results", effectiveTab === "results" ? "secondary" : "ghost", `aria-pressed="${effectiveTab === "results"}"`)}
           ${button(`★ 已定稿 ${approvedResults.length}`, "poster-tab", "approved", effectiveTab === "approved" ? "secondary" : "ghost", `aria-pressed="${effectiveTab === "approved"}"`)}
           ${button(`参考原图${count ? ` (${count})` : ""}`, "poster-tab", "reference", effectiveTab === "reference" ? "secondary" : "ghost", `aria-pressed="${effectiveTab === "reference"}"`)}
         </div>
         <div class="row poster-stage-actions">
-          ${effectiveTab !== "reference" && results.length > 1 ? `<button type="button" class="btn btn-ghost poster-view-toggle" data-action="poster-gallery-mode" data-value="${galleryMode === "grid" ? "focus" : "grid"}">${galleryMode === "grid" ? "切回大图精看" : "网格平铺全部"}</button>` : ""}
+          ${effectiveTab !== "reference" && effectiveTab !== "batch" && results.length > 1 ? `<button type="button" class="btn btn-ghost poster-view-toggle" data-action="poster-gallery-mode" data-value="${galleryMode === "grid" ? "focus" : "grid"}">${galleryMode === "grid" ? "切回大图精看" : "网格平铺全部"}</button>` : ""}
           ${approvedResults.length
             ? button(`打包定稿 (${approvedResults.length})`, "poster-export-approved", "", "primary", ui.uploading ? "disabled" : "")
             : (completed.length ? button(`打包下载 (${completed.length})`, "export-poster", "", "secondary", ui.uploading ? "disabled" : "") : "")}
@@ -957,17 +985,19 @@ function posterView() {
 
       <div class="poster-workspace-body" data-poster-scroll="gallery">
         ${effectiveTab === "results" ? posterLiveProgressDeck(activeJobs, submittingSince) : ""}
-        ${effectiveTab === "reference"
-          ? posterReferenceStage()
-          : !results.length && !activeJobs.length && submittingSince === undefined
-            ? posterQuickStartStage(source)
-            : !visibleResults.length && effectiveTab === "results"
-              ? ""
-              : galleryMode === "focus"
-                ? posterFocusStage(poster, visibleResults, submitting, languageBusy)
-                : (visibleResults.length
-                  ? `<div class="poster-gallery poster-gallery-v2" tabindex="0" role="region" aria-label="海报生成结果">${posterGallery(posterFormats, effectiveTab === "approved")}</div>`
-                  : `<div class="poster-empty-stage"><div class="poster-empty-copy"><strong>还没有已定稿的海报</strong><p class="meta">在「作品画廊」里给满意的作品点亮 <b>☆ 设为定稿</b> 即可收入这里。</p>${button("返回作品画廊", "poster-tab", "results", "secondary")}</div></div>`)}
+        ${effectiveTab === "batch"
+          ? posterBatchMatrixStage(poster, batch, languageBusy)
+          : effectiveTab === "reference"
+            ? posterReferenceStage()
+            : !results.length && !activeJobs.length && submittingSince === undefined
+              ? posterQuickStartStage(source)
+              : !visibleResults.length && effectiveTab === "results"
+                ? ""
+                : galleryMode === "focus"
+                  ? posterFocusStage(poster, visibleResults, submitting, languageBusy)
+                  : (visibleResults.length
+                    ? `<div class="poster-gallery poster-gallery-v2" tabindex="0" role="region" aria-label="海报生成结果">${posterGallery(posterFormats, effectiveTab === "approved")}</div>`
+                    : `<div class="poster-empty-stage"><div class="poster-empty-copy"><strong>还没有已定稿的海报</strong><p class="meta">在「作品画廊」里给满意的作品点亮 <b>☆ 设为定稿</b> 即可收入这里。</p>${button("返回作品画廊", "poster-tab", "results", "secondary")}</div></div>`)}
       </div>
     </section>
   </div>`, "poster-editor");
@@ -1409,5 +1439,686 @@ async function posterAdvisor(plan = false) {
         }
       }
     }
+  }
+}
+
+/* ==================== 统一多参考图素材池 & AI 套图策划引擎 ==================== */
+
+const posterBatchRuntime = {
+  queuedIds: [],
+  paused: false,
+  dispatching: false,
+  owner: null,
+  documentId: ""
+};
+
+function posterRefEntries() {
+  return posterReferenceTargets
+    .filter(slot => ui.file[slot]?.url)
+    .map((slot, index) => ({slot, index: index + 1, file: ui.file[slot], isPrimary: slot === "poster-product"}));
+}
+
+function addPosterRefAsset(assetId) {
+  const file = ui.files.find(item => item.id === assetId && item.mime?.startsWith("image/"));
+  if (!file) return false;
+  const existing = posterReferenceTargets.find(slot => ui.file[slot]?.id === file.id);
+  if (existing) {
+    notify(`「${file.name}」已在参考素材池中。`);
+    return true;
+  }
+  const slot = posterReferenceTargets.find(target => !ui.file[target]);
+  if (!slot) {
+    notify(`参考素材最多支持 ${POSTER_MAX_REFERENCES} 张，请先移除一张。`);
+    return false;
+  }
+  assignFile(slot, uploadDescriptor(file));
+  save();
+  render();
+  notify(`已将「${file.name}」拖入海报参考素材池。`);
+  return true;
+}
+
+function clearPosterSlot(slot) {
+  delete ui.file[slot];
+  delete state.uploads[slot];
+}
+
+function setPosterPrimarySlot(slot) {
+  if (!slot || slot === "poster-product" || !ui.file[slot]) return;
+  const prevPrimary = ui.file["poster-product"];
+  const nextPrimary = ui.file[slot];
+  assignFile("poster-product", nextPrimary);
+  if (prevPrimary) assignFile(slot, prevPrimary);
+  else clearPosterSlot(slot);
+  save();
+  render();
+  notify(`已将「${nextPrimary.name}」设为第 1 主图。`);
+}
+
+function posterRefPool(compact = false) {
+  const entries = posterRefEntries();
+  const full = entries.length >= POSTER_MAX_REFERENCES;
+  return `<div class="upload-zone poster-ref-pool${compact ? " is-compact" : ""}" tabindex="0" aria-label="产品与参考素材池，支持多图上传、粘贴或从右侧拖入" data-drop-target="poster-refs">
+    <div class="upload-head">
+      <strong>参考素材池 <small class="meta">${entries.length}/${POSTER_MAX_REFERENCES}</small></strong>
+      <div class="row">
+        ${entries.length ? `<button type="button" class="btn btn-ghost poster-ref-clear" data-action="poster-clear-refs" title="清空所有参考图">清空</button>` : ""}
+        ${button("+ 添加素材", "file", "poster-refs", "secondary", `aria-label="添加多张产品或参考素材" ${full ? "disabled" : ""}`)}
+      </div>
+    </div>
+    ${entries.length ? `<div class="poster-ref-grid">${entries.map(item => `
+      <div class="poster-ref-chip${item.isPrimary ? " is-primary" : ""}">
+        <div class="poster-ref-thumb-wrap">
+          ${uploadArtwork(item.file, "upload:" + item.slot, true, "poster-ref-thumb")}
+          <span class="poster-ref-idx">图${item.index}${item.isPrimary ? "·主" : ""}</span>
+          <button type="button" class="poster-ref-del" data-action="detach-file" data-value="${item.slot}" title="移除 ${esc(item.file.name)}" aria-label="移除 ${esc(item.file.name)}">×</button>
+        </div>
+        <div class="poster-ref-foot">
+          <span class="poster-ref-name" title="${esc(item.file.name)}">${esc(item.file.name)}</span>
+          ${!item.isPrimary ? `<button type="button" class="poster-ref-star" data-action="poster-set-primary" data-value="${item.slot}" title="设为第 1 主图">设主图</button>` : ""}
+        </div>
+      </div>`).join("")}</div>` :
+      `<p class="meta poster-ref-hint">批量上传、Ctrl+V 粘贴，或直接把<b>右侧生成的海报拖到这里</b>；AI 会自动识别所有素材。</p>`}
+  </div>`;
+}
+
+function posterBatchState(poster = state.poster) {
+  if (!poster.batch || typeof poster.batch !== "object") {
+    poster.batch = {
+      brief: "",
+      strategy: "explore",
+      count: 6,
+      formatId: posterPrimaryFormatId(poster),
+      summary: "",
+      followUp: "",
+      cards: []
+    };
+  }
+  const b = poster.batch;
+  if (!["explore", "styles", "selling_points", "custom"].includes(b.strategy)) b.strategy = "explore";
+  if (!Number.isFinite(Number(b.count)) || Number(b.count) < 1) b.count = 6;
+  if (!posterFormats.some(f => f.id === b.formatId)) b.formatId = posterPrimaryFormatId(poster);
+  if (!Array.isArray(b.cards)) b.cards = [];
+  return b;
+}
+
+function posterBatchQueueStats(poster = state.poster) {
+  const batch = posterBatchState(poster);
+  const jobsById = new Map((live.allJobs || []).map(job => [job.id, job]));
+  let activeCount = 0;
+  let queuedCount = 0;
+  let doneCount = 0;
+  let failedCount = 0;
+  for (const card of batch.cards) {
+    const job = card.jobId ? jobsById.get(card.jobId) : null;
+    if (job && activeJob(job)) activeCount++;
+    else if (posterBatchRuntime.documentId === poster.documentId && posterBatchRuntime.queuedIds.includes(card.id)) queuedCount++;
+    else if (card.assetId || job?.assetId) doneCount++;
+    else if (card.status === "failed" || job?.status === "failed") failedCount++;
+  }
+  return {activeCount, queuedCount, doneCount, failedCount, paused: posterBatchRuntime.paused};
+}
+
+function posterBatchPlannerPanel(poster, batch, refCount, busy) {
+  const modelCap = refCount > 1 ? "multiReference" : refCount ? "reference" : "generate";
+  const presets = [4, 6, 8];
+  const hasCards = batch.cards.length > 0;
+  return `<div class="stack poster-form-sections poster-batch-panel">
+    <section class="poster-step-card">
+      <div class="poster-step-title"><span class="poster-step-num">1</span><h3>批量产品素材 <small class="meta">支持多图，AI 自动选图搭配</small></h3></div>
+      ${posterRefPool(true)}
+    </section>
+
+    <section class="poster-step-card">
+      <div class="poster-step-title"><span class="poster-step-num">2</span><h3>告诉 AI 你的推广需求</h3></div>
+      <label class="field">
+        <textarea class="textarea poster-batch-brief" data-field="poster-batch-brief" maxlength="3000" rows="4" ${busy ? "disabled" : ""}
+          placeholder="例如：我做了一个叫「草根的篮球」的约球小程序，主要给普通球友找人组局用，现在要在小红书和朋友圈做推广，帮我策划一组多种风格的宣传海报…">${esc(batch.brief || "")}</textarea>
+      </label>
+    </section>
+
+    <section class="poster-step-card">
+      <div class="poster-step-title"><span class="poster-step-num">3</span><h3>出图策略与套图数量</h3></div>
+      <div class="poster-strategy-list" role="radiogroup" aria-label="套图出图策略">
+        ${posterBatchStrategies.map(st => `
+          <button type="button" class="poster-strategy-card${batch.strategy === st.id ? " is-selected" : ""}" data-action="poster-batch-strategy" data-value="${st.id}" aria-pressed="${batch.strategy === st.id}" ${busy ? "disabled" : ""}>
+            <b>${st.name}</b>
+            <small>${st.desc}</small>
+          </button>`).join("")}
+      </div>
+      <div class="poster-batch-qty-row">
+        <span class="meta">策划张数</span>
+        <div class="row poster-batch-qty-controls">
+          ${presets.map(n => `<button type="button" class="poster-qty-chip${Number(batch.count) === n ? " is-active" : ""}" data-action="poster-batch-preset-count" data-value="${n}" ${busy ? "disabled" : ""}>${n} 张</button>`).join("")}
+          <label class="poster-qty-custom" title="可自定义任意张数，如 12、16、20">
+            <input type="number" class="input" min="1" step="1" data-field="poster-batch-custom-count" value="${esc(String(batch.count))}" ${busy ? "disabled" : ""} aria-label="自定义策划张数">
+            <span>张</span>
+          </label>
+        </div>
+      </div>
+      <label class="field poster-batch-fmt-field">
+        <span class="poster-field-label">默认基准尺寸</span>
+        <select class="input" data-field="poster-batch-format" ${busy ? "disabled" : ""}>
+          ${posterFormats.map(f => `<option value="${f.id}"${batch.formatId === f.id ? " selected" : ""}>${esc(posterFormatLabel(f))}（${f.ratio} · ${f.width}×${f.height}）</option>`).join("")}
+        </select>
+      </label>
+      <div class="row poster-batch-plan-actions">
+        <button type="button" class="btn btn-secondary" data-action="poster-batch-plan" ${busy ? "disabled" : ""}>
+          ${busy ? "AI 策划中…" : hasCards ? `↻ 重新策划 ${batch.count} 套` : `✨ AI 批量策划 ${batch.count} 套`}
+        </button>
+        ${hasCards ? `<button type="button" class="btn btn-ghost" data-action="poster-batch-append" ${busy ? "disabled" : ""}>＋ AI 追加</button>` : ""}
+      </div>
+    </section>
+
+    ${hasCards ? `<section class="poster-step-card poster-batch-followup-card">
+      <div class="poster-step-title"><span class="poster-step-num">4</span><h3>追问与微调提案 <small class="meta">保留对话灵活度</small></h3></div>
+      <textarea class="textarea" data-field="poster-batch-followup" rows="2" maxlength="1500" ${busy ? "disabled" : ""}
+        placeholder="例如：第 2、4 张改年轻潮酷一点；或者再补 4 张偏线下球场拉新主题…">${esc(batch.followUp || "")}</textarea>
+      <div class="row">
+        <button type="button" class="btn btn-secondary" data-action="poster-batch-refine" ${busy ? "disabled" : ""}>✨ 按指令优化提案</button>
+        <button type="button" class="btn btn-ghost" data-action="poster-batch-append-followup" ${busy ? "disabled" : ""}>＋ 按指令追加新卡</button>
+      </div>
+    </section>` : ""}
+
+    <details class="poster-collapse">
+      <summary><span>模型设置</span><small class="meta">语言模型 / 生图模型</small></summary>
+      <div class="stack poster-collapse-body">
+        ${modelSelect("poster-language-model", "chat", "text", poster.languageModel, "策划语言模型")}
+        ${modelSelect("poster-model", "image", modelCap, poster.model, "批量生图模型")}
+      </div>
+    </details>
+  </div>`;
+}
+
+function posterBatchCardAsset(card) {
+  const jobsById = new Map((live.allJobs || []).map(job => [job.id, job]));
+  const job = card.jobId ? jobsById.get(card.jobId) : null;
+  const assetId = card.assetId || job?.assetId || "";
+  const asset = assetId ? ui.files.find(file => file.id === assetId) : null;
+  return {job, asset};
+}
+
+function posterBatchMatrixStage(poster, batch, planningBusy) {
+  const cards = batch.cards || [];
+  const refs = posterRefEntries();
+  const stats = posterBatchQueueStats(poster);
+  const selectedCards = cards.filter(c => c.selected !== false);
+  const maxRefCount = selectedCards.reduce((max, c) => Math.max(max, (c.imageIndexes || []).length), 0);
+  const modelCap = maxRefCount > 1 ? "multiReference" : maxRefCount ? "reference" : "generate";
+  const currentModel = modelFor("image", modelCap, poster.model).selected;
+  const estCost = currentModel ? points(currentModel.price * selectedCards.length) : "—";
+  const queueRunning = stats.activeCount > 0 || stats.queuedCount > 0;
+  const allSelected = cards.length > 0 && selectedCards.length === cards.length;
+
+  if (!cards.length) {
+    return `<div class="poster-batch-empty">
+      <div class="poster-batch-empty-inner">
+        <span class="poster-badge-ready">✨ AI 多维套图策划</span>
+        <h3>一次批量扔入多张产品图，AI 自动出多套不同风格与视角的宣传海报</h3>
+        <p class="meta">支持一次策划 4 / 6 / 8 张，或手动自定义 16 张以上（超出并发数自动排队生成）。先在右侧预览和微调每张提案卡，审核满意再一键批量出图！</p>
+        <div class="poster-batch-empty-steps">
+          <div><b>① 上传多图</b><span>产品实拍、小程序多屏截图、Logo 都可批量放左侧</span></div>
+          <div><b>② AI 批量提案</b><span>自动识别每张图并分配不同创意维度与参考图组合</span></div>
+          <div><b>③ 矩阵比稿定稿</b><span>右键直接复制图片、拖动到左侧复用、选中冠军稿一键延展多尺寸</span></div>
+        </div>
+        <div class="row">
+          <button type="button" class="btn btn-primary" data-action="poster-batch-plan" ${planningBusy ? "disabled" : ""}>${planningBusy ? "AI 正在策划中…" : `✨ 立即生成 ${batch.count} 套提案`}</button>
+          <button type="button" class="btn btn-secondary" data-action="poster-batch-add-manual">＋ 手动空白添加 1 张</button>
+        </div>
+      </div>
+    </div>`;
+  }
+
+  return `<div class="poster-batch-stage">
+    <div class="poster-batch-bar">
+      <div class="poster-batch-bar-left">
+        ${batch.summary ? `<p class="poster-batch-summary"><b>AI 洞察：</b>${esc(batch.summary)}</p>` : ""}
+        <div class="row poster-batch-meta-pills">
+          <span class="poster-pill-subtle">共 ${cards.length} 套 · 已选 ${selectedCards.length} 张</span>
+          <span class="poster-pill-subtle">预计 ${estCost} 积分</span>
+          <span class="poster-pill-subtle">并发 ${POSTER_BATCH_CONCURRENCY} 张 / 超出自动排队</span>
+          ${stats.doneCount ? `<span class="poster-pill-accent">已完成 ${stats.doneCount} 张</span>` : ""}
+          ${stats.failedCount ? `<span class="poster-pill-warn">失败 ${stats.failedCount} 张</span>` : ""}
+        </div>
+      </div>
+      <div class="row poster-batch-bar-actions">
+        <button type="button" class="btn btn-ghost" data-action="poster-batch-select-all" data-value="${allSelected ? "0" : "1"}">${allSelected ? "取消全选" : "全选"}</button>
+        <button type="button" class="btn btn-secondary" data-action="poster-batch-add-manual">＋ 加 1 张</button>
+        ${stats.failedCount ? `<button type="button" class="btn btn-secondary" data-action="poster-batch-retry-failed">↻ 重试失败 (${stats.failedCount})</button>` : ""}
+        ${queueRunning
+          ? `<button type="button" class="btn btn-secondary" data-action="poster-batch-toggle-pause">${stats.paused ? "▶ 继续队列" : "⏸ 暂停队列"}</button>
+             <button type="button" class="btn btn-ghost" data-action="poster-batch-cancel-queue">取消排队</button>`
+          : `<button type="button" class="btn btn-primary" data-action="poster-batch-run" ${!selectedCards.length || planningBusy ? "disabled" : ""}>🚀 一键生成选中 (${selectedCards.length} 张)</button>`}
+        <button type="button" class="btn btn-ghost" data-action="poster-batch-clear" ${queueRunning ? "disabled" : ""}>清空</button>
+      </div>
+    </div>
+
+    <div class="poster-batch-grid">
+      ${cards.map((card, idx) => {
+        const format = posterFormatById(card.formatId || batch.formatId);
+        const {job, asset} = posterBatchCardAsset(card);
+        const isRunning = Boolean(job && activeJob(job));
+        const queuePos = posterBatchRuntime.documentId === poster.documentId ? posterBatchRuntime.queuedIds.indexOf(card.id) : -1;
+        const isQueued = !isRunning && queuePos >= 0;
+        const isFailed = !isRunning && !isQueued && !asset && (card.status === "failed" || job?.status === "failed");
+        const checked = card.selected !== false;
+        const resultKey = asset ? `${format.id}:${asset.id}` : "";
+        const approved = asset ? isPosterResultApproved({key: resultKey, asset}, poster) : false;
+        const elapsed = isRunning && Number.isFinite(job.created) ? jobSeconds(job.created) : 0;
+        const prog = isRunning ? posterProgressInfo(elapsed, job.status) : null;
+        const showEditor = !asset || Boolean(card.editingPrompt);
+
+        return `<article class="poster-batch-card${checked ? " is-selected" : ""}${isRunning ? " is-running" : ""}${isQueued ? " is-queued" : ""}${approved ? " is-approved" : ""}" data-batch-card="${esc(card.id)}">
+          <header class="poster-batch-card-head">
+            <label class="poster-batch-check">
+              <input type="checkbox" data-batch-toggle="${esc(card.id)}" ${checked ? "checked" : ""}>
+              <span class="poster-batch-num">#${idx + 1}</span>
+            </label>
+            <input type="text" class="poster-batch-angle-input" data-batch-field="angle" data-card-id="${esc(card.id)}" maxlength="28" value="${esc(card.angle || `方向 ${idx + 1}`)}" aria-label="创意维度">
+            <select class="poster-batch-fmt-select" data-batch-field="formatId" data-card-id="${esc(card.id)}" aria-label="海报尺寸">
+              ${posterFormats.map(f => `<option value="${f.id}"${format.id === f.id ? " selected" : ""}>${f.ratio}</option>`).join("")}
+            </select>
+            <button type="button" class="poster-batch-icon-btn" data-action="poster-batch-reroll-card" data-value="${esc(card.id)}" title="让 AI 换一个新创意" ${planningBusy || isRunning ? "disabled" : ""}>🎲</button>
+            <button type="button" class="poster-batch-icon-btn" data-action="poster-batch-remove-card" data-value="${esc(card.id)}" title="删除此方案" ${isRunning ? "disabled" : ""}>×</button>
+          </header>
+
+          ${asset ? `<div class="poster-batch-card-media" draggable="true" data-studio-asset="${esc(asset.id)}" title="右键可复制图片；按住可拖动到左侧作为参考图">
+            <div data-poster-art="${format.id}" data-asset="${esc(asset.id)}">${posterArtwork(format, asset)}</div>
+            <button type="button" class="poster-star-chip${approved ? " is-active" : ""}" data-action="poster-approve" data-value="${esc(resultKey)}" aria-pressed="${approved}">${approved ? "★ 已定稿" : "☆ 定稿"}</button>
+          </div>` : isRunning ? `<div class="poster-batch-card-media is-pending">
+            <div class="poster-gen-canvas">
+              <div class="poster-gen-aurora" aria-hidden="true"></div>
+              <div class="poster-gen-scanline" aria-hidden="true"></div>
+              <div class="poster-gen-center">
+                <div class="poster-gen-orb is-sm" aria-hidden="true"></div>
+                <strong data-poster-stage-copy data-job-since="${job.created || ""}" data-job-status="${job.status || "running"}">${prog ? prog.stage : "正在生成…"}</strong>
+                <div class="poster-gen-bar"><i data-poster-progress-fill data-job-since="${job.created || ""}" data-job-status="${job.status || "running"}" style="width:${prog ? prog.pct : 20}%"></i></div>
+              </div>
+            </div>
+          </div>` : isQueued ? `<div class="poster-batch-card-media is-queued">
+            <div class="poster-batch-queue-pill">⏳ 排队中（顺位 #${queuePos + 1}）</div>
+            <p class="meta">前序任务完成后自动开始生成</p>
+          </div>` : isFailed ? `<div class="poster-batch-card-media is-failed">
+            <p class="poster-batch-error">${esc(card.error || job?.error || "生成失败，请重试")}</p>
+            <button type="button" class="btn btn-secondary" data-action="poster-batch-run-single" data-value="${esc(card.id)}">↻ 重新生成</button>
+          </div>` : ""}
+
+          ${showEditor ? `<div class="poster-batch-card-body">
+            <input type="text" class="input poster-batch-title-input" data-batch-field="title" data-card-id="${esc(card.id)}" maxlength="36" value="${esc(card.title || "")}" placeholder="主标题（必填或留空由 AI 发挥）">
+            <input type="text" class="input poster-batch-sub-input" data-batch-field="subtitle" data-card-id="${esc(card.id)}" maxlength="64" value="${esc(card.subtitle || "")}" placeholder="副标题 / 卖点标签">
+            ${refs.length ? `<div class="poster-batch-refs" aria-label="本张选配参考图">
+              <span class="meta">选图:</span>
+              ${refs.map(ref => {
+                const picked = (card.imageIndexes || []).includes(ref.index);
+                return `<button type="button" class="poster-batch-ref-pill${picked ? " is-picked" : ""}" data-action="poster-batch-toggle-ref" data-value="${esc(card.id)}:${ref.index}" aria-pressed="${picked}" title="${esc(ref.file.name)}">
+                  <img src="${esc(ref.file.url)}" alt=""><span>图${ref.index}</span>
+                </button>`;
+              }).join("")}
+            </div>` : ""}
+            <textarea class="textarea poster-batch-prompt-input" data-batch-field="prompt" data-card-id="${esc(card.id)}" rows="3" maxlength="2000" placeholder="画面构图、场景氛围与排版指令…">${esc(card.prompt || "")}</textarea>
+          </div>` : `<div class="poster-batch-card-caption">
+            <strong title="${esc(card.title || "")}">${esc(card.title || card.angle || `方案 #${idx + 1}`)}</strong>
+            ${card.subtitle ? `<small>${esc(card.subtitle)}</small>` : ""}
+          </div>`}
+
+          <footer class="poster-batch-card-foot">
+            ${asset ? `
+              <button type="button" class="btn btn-secondary" data-action="poster-focus-from-batch" data-value="${esc(resultKey)}">大图精看</button>
+              <button type="button" class="btn btn-ghost" data-action="poster-batch-run-single" data-value="${esc(card.id)}" ${isRunning ? "disabled" : ""}>↻ 重绘</button>
+              <button type="button" class="btn btn-ghost" data-action="poster-extend-from-batch" data-value="${esc(resultKey)}">延展</button>
+              <button type="button" class="btn btn-ghost" data-action="poster-batch-toggle-edit" data-value="${esc(card.id)}">${card.editingPrompt ? "收起" : "改词"}</button>
+              <button type="button" class="btn btn-ghost" data-action="poster-download" data-value="${esc(resultKey)}">下载</button>
+            ` : `
+              <button type="button" class="btn btn-secondary" data-action="poster-batch-run-single" data-value="${esc(card.id)}" ${isRunning || isQueued ? "disabled" : ""}>${isRunning ? "生成中…" : isQueued ? "排队中…" : "单独生成"}</button>
+              <span class="meta">${format.ratio} · ${(card.imageIndexes || []).length ? `用 ${(card.imageIndexes || []).length} 张参考图` : "纯文生图"}</span>
+            `}
+          </footer>
+        </article>`;
+      }).join("")}
+    </div>
+  </div>`;
+}
+
+function posterBatchCardPrompt(card, format, imageIds) {
+  const styleCard = posterStyleCards.find(item => item.id === card.styleKey) || posterStyleCards[0];
+  const parts = [
+    `【设计定位】商业宣传成品海报（${card.angle || "创意方案"}），目标用途：${posterFormatLabel(format)}（${format.ratio}）。`,
+    `【视觉风格参考】${styleCard.name}——${styleCard.artDirection}。`,
+    card.prompt?.trim() ? `【画面构图与视觉呈现】${card.prompt.trim()}` : ""
+  ];
+  const copyLines = [
+    card.title?.trim() ? `- 主标题（视觉焦点，大字醒目，中文笔画精准无错字）：「${card.title.trim()}」` : "",
+    card.subtitle?.trim() ? `- 副标题 / 核心卖点：「${card.subtitle.trim()}」` : "",
+    card.badge?.trim() ? `- 行动角标 / 标签：「${card.badge.trim()}」` : ""
+  ].filter(Boolean);
+  if (copyLines.length) {
+    parts.push(`【海报必现文字与专业排版】\n${copyLines.join("\n")}`);
+  }
+  return posterFullImagePrompt(format, imageIds, parts.filter(Boolean).join("\n"), {isBatch: true});
+}
+
+function posterBatchCardImageIds(card, model = null) {
+  const refs = posterRefEntries();
+  const indexes = Array.isArray(card.imageIndexes) ? card.imageIndexes : [];
+  let ids = indexes.map(i => refs[i - 1]?.file?.id).filter(Boolean);
+  ids = [...new Set(ids)];
+  if (model?.maxReferences && ids.length > model.maxReferences) {
+    ids = ids.slice(0, model.maxReferences);
+  }
+  return ids;
+}
+
+async function posterBatchPlan(mode = "plan", targetCardId = null) {
+  if (!requireAccount(() => posterBatchPlan(mode, targetCardId))) return;
+  if (pending.has("poster-batch-plan")) return;
+  const poster = state.poster;
+  const batch = posterBatchState(poster);
+  const refs = posterRefEntries();
+  const assetIds = refs.map(r => r.file.id);
+  const brief = (batch.brief || "").trim();
+  const instruction = (batch.followUp || "").trim();
+  if (!brief && !assetIds.length && !instruction) {
+    return notify("请先在左侧上传产品参考图，或输入你的推广需求。");
+  }
+  const chatModel = modelFor("chat", assetIds.length ? "vision" : "text", poster.languageModel).selected
+    || modelFor("chat", "text", poster.languageModel).selected;
+  if (!chatModel) return notify("请先在后台设置上架语言模型。");
+
+  const owner = identity;
+  const format = posterFormatById(batch.formatId);
+  const totalRequested = mode === "reroll-card"
+    ? 1
+    : mode === "refine"
+      ? Math.max(1, batch.cards.length || Math.floor(Number(batch.count) || 6))
+      : Math.max(1, Math.floor(Number(batch.count) || 6));
+  const targetCount = mode === "append" ? Math.min(6, Math.max(1, totalRequested)) : totalRequested;
+  const chunkSize = 8;
+
+  pending.set("poster-batch-plan", true);
+  poster.previewTab = "batch";
+  if (ui.route === "poster") render();
+
+  try {
+    let remaining = targetCount;
+    let accumulated = mode === "plan" || mode === "refine" ? [] : [...batch.cards];
+    let firstSummary = mode === "plan" || mode === "refine" ? "" : (batch.summary || "");
+    const existingForPrompt = () => (mode === "refine" && accumulated.length === 0 ? batch.cards : accumulated).map(c => ({
+      angle: c.angle, title: c.title, subtitle: c.subtitle, styleKey: c.styleKey
+    }));
+
+    while (remaining > 0) {
+      if (owner !== identity || poster !== state.poster) return;
+      const sliceCount = Math.min(chunkSize, remaining);
+      const effectiveMode = mode === "reroll-card"
+        ? "append"
+        : ((mode === "plan" || mode === "refine") && accumulated.length > 0 ? "append" : mode);
+      const result = await api("poster/plan-batch", "POST", {
+        modelId: chatModel.id,
+        tokenRates: chatModel.tokenRates,
+        requestId: crypto.randomUUID(),
+        brief,
+        instruction: mode === "reroll-card"
+          ? "请换一个与当前列表完全不同的全新创意视角和视觉构图，输出 1 套高质量提案。"
+          : instruction,
+        strategy: batch.strategy,
+        mode: effectiveMode,
+        count: sliceCount,
+        defaultFormat: format.id,
+        formatLabel: `${posterFormatLabel(format)}（${format.ratio}）`,
+        assetIds,
+        productId: ui.file["poster-product"]?.id || null,
+        existingCards: existingForPrompt()
+      });
+      if (owner !== identity || poster !== state.poster) return;
+      if (result?.billing) updateWallet(result.billing);
+      const plan = result?.plan;
+      if (!plan?.cards?.length) break;
+      if (plan.summary && !firstSummary) firstSummary = plan.summary;
+
+      const mapped = plan.cards.map(item => ({
+        id: crypto.randomUUID(),
+        angle: item.angle,
+        title: item.title,
+        subtitle: item.subtitle,
+        badge: item.badge || "",
+        styleKey: item.styleKey || "campaign",
+        formatId: item.formatId || format.id,
+        imageIndexes: Array.isArray(item.imageIndexes) ? item.imageIndexes : [],
+        prompt: item.prompt || "",
+        selected: true,
+        status: "draft",
+        jobId: "",
+        assetId: "",
+        error: "",
+        editingPrompt: false
+      }));
+
+      if (mode === "reroll-card" && targetCardId) {
+        const idx = batch.cards.findIndex(c => c.id === targetCardId);
+        if (idx >= 0) {
+          batch.cards[idx] = {...mapped[0], id: targetCardId};
+        }
+        remaining = 0;
+      } else {
+        accumulated = [...accumulated, ...mapped];
+        batch.cards = accumulated;
+        batch.summary = firstSummary || plan.summary || batch.summary;
+        remaining -= mapped.length;
+      }
+      save();
+      if (ui.route === "poster") render();
+      if (mapped.length < sliceCount) break;
+    }
+
+    if (mode === "refine") batch.followUp = "";
+    save();
+    notify(mode === "reroll-card"
+      ? "已为你换了一个全新创意方案。"
+      : `已规划完成，当前共 ${batch.cards.length} 套海报提案，审核后可一键批量生成！`);
+  } catch (error) {
+    notify(error.message || "AI 批量策划失败，请稍后重试。");
+  } finally {
+    if (owner === identity) {
+      pending.delete("poster-batch-plan");
+      if (ui.route === "poster") render();
+    }
+  }
+}
+
+function posterBatchAddManualCard() {
+  const poster = state.poster;
+  const batch = posterBatchState(poster);
+  const refs = posterRefEntries();
+  const num = batch.cards.length + 1;
+  batch.cards.push({
+    id: crypto.randomUUID(),
+    angle: `自定义方案 ${num}`,
+    title: "",
+    subtitle: "",
+    badge: "",
+    styleKey: "campaign",
+    formatId: batch.formatId || posterPrimaryFormatId(poster),
+    imageIndexes: refs.length ? [1] : [],
+    prompt: "",
+    selected: true,
+    status: "draft",
+    jobId: "",
+    assetId: "",
+    error: "",
+    editingPrompt: true
+  });
+  poster.previewTab = "batch";
+  save();
+  render();
+}
+
+function posterBatchStartQueue(singleCardId = null) {
+  if (ui.uploading) return notify("正在添加素材，请稍等。");
+  if (!requireAccount(() => posterBatchStartQueue(singleCardId))) return;
+  const poster = state.poster;
+  const batch = posterBatchState(poster);
+  const jobsById = new Map((live.allJobs || []).map(job => [job.id, job]));
+  const targets = (singleCardId
+    ? batch.cards.filter(c => c.id === singleCardId)
+    : batch.cards.filter(c => c.selected !== false)
+  ).filter(c => !(c.jobId && activeJob(jobsById.get(c.jobId) || {})));
+  if (!targets.length) return notify("请先勾选至少 1 张未在生成中的海报提案。");
+
+  const maxRefs = targets.reduce((max, c) => Math.max(max, posterBatchCardImageIds(c).length), 0);
+  const modelCap = maxRefs > 1 ? "multiReference" : maxRefs ? "reference" : "generate";
+  const model = modelFor("image", modelCap, poster.model).selected;
+  if (!model) return notify("当前操作需要先在后台设置上架适用的图片模型。");
+
+  const totalCost = model.price * targets.length;
+  if (totalCost > available()) return notify(`积分余额不足（需要约 ${points(totalCost)} 积分）。`);
+
+  const enqueue = () => {
+    if (posterBatchRuntime.documentId !== poster.documentId || posterBatchRuntime.owner !== identity) {
+      posterBatchRuntime.queuedIds = [];
+      posterBatchRuntime.owner = identity;
+      posterBatchRuntime.documentId = poster.documentId || (poster.documentId = crypto.randomUUID());
+    }
+    posterBatchRuntime.paused = false;
+    for (const card of targets) {
+      card.status = "queued";
+      card.error = "";
+      card.jobId = "";
+      card.assetId = "";
+      card.editingPrompt = false;
+      if (!posterBatchRuntime.queuedIds.includes(card.id)) {
+        posterBatchRuntime.queuedIds.push(card.id);
+      }
+    }
+    poster.previewTab = "batch";
+    save();
+    render();
+    posterBatchPumpQueue();
+  };
+
+  if (singleCardId) return enqueue();
+  openModal(
+    "确认批量生成套图",
+    `共 ${targets.length} 张 · ${model.name} · 预计 ${points(totalCost)} 积分`,
+    `将按最多 ${POSTER_BATCH_CONCURRENCY} 张并发依次排队生成，成品会自动存入作品画廊并支持定稿、复制和延展多尺寸。`,
+    `确认生成 ${targets.length} 张`,
+    enqueue
+  );
+}
+
+async function posterBatchPumpQueue() {
+  if (posterBatchRuntime.dispatching || posterBatchRuntime.paused) return;
+  const poster = state.poster;
+  if (!poster || poster.documentId !== posterBatchRuntime.documentId || identity !== posterBatchRuntime.owner) return;
+  if (!posterBatchRuntime.queuedIds.length) return;
+  const batch = posterBatchState(poster);
+  const jobsById = new Map((live.allJobs || []).map(job => [job.id, job]));
+  let activeCount = 0;
+  for (const card of batch.cards) {
+    const job = card.jobId ? jobsById.get(card.jobId) : null;
+    if (job && activeJob(job)) activeCount++;
+  }
+  const availableSlots = POSTER_BATCH_CONCURRENCY - activeCount;
+  if (availableSlots <= 0) return;
+
+  posterBatchRuntime.dispatching = true;
+  try {
+    const ownerId = account?.id;
+    if (!ownerId) return;
+    let dispatched = 0;
+    while (dispatched < availableSlots && posterBatchRuntime.queuedIds.length && !posterBatchRuntime.paused) {
+      if (identity !== posterBatchRuntime.owner || poster !== state.poster) return;
+      const cardId = posterBatchRuntime.queuedIds.shift();
+      const card = batch.cards.find(c => c.id === cardId);
+      if (!card) continue;
+      const format = posterFormatById(card.formatId || batch.formatId);
+      const rawIds = posterBatchCardImageIds(card);
+      const modelCap = rawIds.length > 1 ? "multiReference" : rawIds.length ? "reference" : "generate";
+      const model = modelFor("image", modelCap, poster.model).selected;
+      if (!model) {
+        card.status = "failed";
+        card.error = "未找到可用的图片模型";
+        continue;
+      }
+      if (model.price > available()) {
+        posterBatchRuntime.queuedIds.unshift(cardId);
+        posterBatchRuntime.paused = true;
+        notify("积分余额不足，剩余排队任务已自动暂停。");
+        break;
+      }
+      const imageIds = posterBatchCardImageIds(card, model);
+      const request = {
+        label: `套图 · ${card.angle || posterFormatLabel(format)}`,
+        size: `${format.width}x${format.height}`,
+        imageIds,
+        prompt: posterBatchCardPrompt(card, format, imageIds),
+        scope: "poster",
+        modelId: model.id,
+        unitPrice: model.price,
+        requestId: crypto.randomUUID(),
+        context: {
+          documentId: poster.documentId,
+          formatId: format.id,
+          posterPromptOnly: true,
+          variantSlot: `b${card.id.slice(0, 6)}`,
+          batchCardId: card.id,
+          batchAngle: card.angle || ""
+        }
+      };
+      try {
+        const result = await api("jobs", "POST", {ownerId, requests: [request]});
+        if (identity !== posterBatchRuntime.owner || poster !== state.poster) return;
+        updateWallet(result);
+        const job = result?.jobs?.[0];
+        if (job) {
+          if (!live.jobs.some(item => item.id === job.id)) live.jobs.unshift(job);
+          if (!live.allJobs.some(item => item.id === job.id)) live.allJobs.unshift(job);
+          const tracked = new Map((poster.tracked || []).map(item => [item.id, item]));
+          if (!tracked.has(job.id)) tracked.set(job.id, {id: job.id, ...job.context});
+          poster.tracked = [...tracked.values()];
+          if (!state.projects.includes("poster")) state.projects.push("poster");
+          card.jobId = job.id;
+          card.status = "running";
+          card.error = "";
+          dispatched++;
+        }
+      } catch (error) {
+        card.status = "failed";
+        card.error = error.message || "提交任务失败";
+      }
+    }
+    save();
+    if (ui.route === "poster") render();
+    if (typeof poll === "function" && dispatched > 0) poll();
+  } finally {
+    posterBatchRuntime.dispatching = false;
+  }
+}
+
+function syncPosterBatchQueue(jobs) {
+  const poster = state?.poster;
+  if (!poster?.batch?.cards?.length) return;
+  const jobsById = new Map((jobs || []).map(job => [job.id, job]));
+  let changed = false;
+  for (const card of poster.batch.cards) {
+    if (!card.jobId) continue;
+    const job = jobsById.get(card.jobId);
+    if (!job) continue;
+    if (job.status === "succeeded" && job.assetId && card.assetId !== job.assetId) {
+      card.assetId = job.assetId;
+      card.status = "succeeded";
+      card.error = "";
+      changed = true;
+    } else if (job.status === "failed" && card.status !== "failed") {
+      card.status = "failed";
+      card.error = job.error || "生成失败";
+      changed = true;
+    }
+  }
+  if (changed) {
+    save();
+    if (ui.route === "poster") render();
+  }
+  if (posterBatchRuntime.queuedIds.length && !posterBatchRuntime.paused && posterBatchRuntime.documentId === poster.documentId) {
+    posterBatchPumpQueue();
   }
 }

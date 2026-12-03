@@ -15,7 +15,8 @@ PPT_SESSION_ID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\Z")
 SCOPE_UPLOADS = {
     "image": {"image", "reference", "generation-reference",
               *(f"{prefix}{index}" for prefix in ("reference", "generation-reference") for index in range(2, 17))},
-    "poster": {"logo", "qr", "poster-product", "poster-reference", "poster-reference2", "poster-reference3"},
+    "poster": {"logo", "qr", "poster-product", "poster-reference",
+               *(f"poster-reference{index}" for index in range(2, 12))},
     "ppt": {"ppt", *(f"ppt{index}" for index in range(2, MAX_PPT_ATTACHMENTS + 1))},
 }
 TEMPLATE_FIELDS = {

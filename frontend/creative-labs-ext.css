@@ -1,0 +1,618 @@
+/* ==========================================================================
+   风沙生图工作台 · 创意玩法中心 4.0 共享外壳样式 (Creative Labs 4.0 Shell)
+   注：仅负责全局分类栏、11 玩法网格切换器与顶部源图拖拽高亮，
+   各独立玩法内部布局由各模块自身专属样式精准控制，彻底避免样式冲突。
+   ========================================================================== */
+
+.labs-cat-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  padding: 10px 14px;
+  border-radius: 14px;
+  border: 1px solid var(--border);
+  background:
+    radial-gradient(ellipse 55% 120% at 8% 0%, rgba(216, 242, 162, 0.08), transparent 65%),
+    radial-gradient(ellipse 45% 120% at 92% 100%, rgba(108, 232, 198, 0.08), transparent 65%),
+    rgba(10, 16, 19, 0.78);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+}
+
+.labs-cat-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 34px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.035);
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  cursor: pointer;
+  transition:
+    color 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.labs-cat-pill span {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+
+.labs-cat-pill:hover {
+  color: var(--fg);
+  border-color: var(--border-bright, rgba(214, 237, 171, 0.34));
+  background: rgba(216, 242, 162, 0.07);
+  transform: translateY(-1px);
+}
+
+.labs-cat-pill[aria-pressed="true"],
+.labs-cat-pill.is-active {
+  color: var(--accent, #d8f2a2);
+  border-color: rgba(216, 242, 162, 0.58);
+  background: linear-gradient(135deg, rgba(216, 242, 162, 0.18), rgba(108, 232, 198, 0.11));
+  box-shadow:
+    0 0 0 1px rgba(216, 242, 162, 0.22),
+    0 6px 20px rgba(216, 242, 162, 0.14),
+    inset 0 1px 0 rgba(255, 255, 255, 0.14);
+}
+
+.labs-cat-pill[aria-pressed="true"] span,
+.labs-cat-pill.is-active span {
+  background: rgba(216, 242, 162, 0.24);
+  color: var(--accent, #d8f2a2);
+}
+
+/* 11 玩法自适应卡片网格 */
+.labs-switcher {
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 12px;
+}
+
+.labs-switcher .labs-tab {
+  min-height: 108px;
+  background: var(--surface-glass, linear-gradient(155deg, rgba(31, 45, 48, 0.78), rgba(15, 22, 25, 0.84)));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+.labs-switcher .labs-tab.is-active {
+  background: linear-gradient(145deg, rgba(216, 242, 162, 0.15), rgba(16, 26, 28, 0.92));
+}
+
+body.labs-stage-fs-open .labs-cat-bar {
+  display: none !important;
+}
+
+/* 顶部源图面板拖拽高亮 */
+.labs-source-panel {
+  transition: border-color 180ms ease, box-shadow 180ms ease, background-color 180ms ease;
+}
+
+.labs-source-panel.is-drop-hover {
+  border-style: dashed;
+  border-color: var(--accent, #d8f2a2);
+  background:
+    radial-gradient(ellipse 80% 90% at 50% 50%, rgba(216, 242, 162, 0.14), rgba(108, 232, 198, 0.06) 60%, rgba(9, 15, 18, 0.88));
+  box-shadow:
+    0 0 0 2px rgba(216, 242, 162, 0.25),
+    0 12px 32px rgba(108, 232, 198, 0.18),
+    inset 0 0 24px rgba(216, 242, 162, 0.10);
+}
+
+/* 素材库选图弹窗 */
+.labs-asset-picker-dialog {
+  width: min(92vw, 820px);
+  max-height: 84vh;
+  padding: 0;
+  border: 1px solid var(--border-bright, rgba(214, 237, 171, 0.34));
+  border-radius: 18px;
+  background: rgba(11, 18, 22, 0.96);
+  color: var(--fg);
+  box-shadow: 0 28px 80px rgba(0, 0, 0, 0.72);
+  overflow: hidden;
+}
+
+.labs-asset-picker-dialog::backdrop {
+  background: rgba(4, 8, 11, 0.74);
+  backdrop-filter: blur(8px);
+}
+
+.labs-picker-shell {
+  display: grid;
+  grid-template-rows: auto auto minmax(0, 1fr);
+  max-height: 84vh;
+}
+
+.labs-picker-head {
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--border);
+  background: rgba(16, 26, 30, 0.85);
+}
+
+.labs-picker-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  padding: 12px 18px;
+  border-bottom: 1px solid var(--border);
+}
+
+.labs-picker-tools .input {
+  flex: 1 1 220px;
+}
+
+.labs-picker-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(128px, 1fr));
+  gap: 12px;
+  padding: 16px 18px;
+  overflow-y: auto;
+  max-height: 58vh;
+}
+
+.labs-picker-card {
+  display: grid;
+  gap: 6px;
+  padding: 7px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--fg);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 150ms ease, transform 150ms ease, background-color 150ms ease;
+}
+
+.labs-picker-card:hover {
+  border-color: var(--accent, #d8f2a2);
+  background: rgba(216, 242, 162, 0.1);
+  transform: translateY(-2px);
+}
+
+.labs-picker-card img {
+  width: 100%;
+  aspect-ratio: 1 / 1;
+  object-fit: cover;
+  border-radius: 8px;
+  background: #070c0f;
+}
+
+.labs-picker-card span {
+  font-size: 11.5px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.labs-prompt-polish-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.labs-prompt-polish-row .input {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+/* 全局非阻塞异步并发任务队列条 (Async Queue Dock) */
+.labs-async-dock {
+  display: grid;
+  gap: 8px;
+  padding: 10px 13px;
+  border-radius: 13px;
+  border: 1px solid rgba(108, 232, 198, 0.30);
+  background: linear-gradient(135deg, rgba(13, 27, 30, 0.88), rgba(9, 16, 20, 0.90));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+}
+
+.labs-async-dock-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.labs-async-dock-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  font-weight: 650;
+  color: #dffbf2;
+}
+
+.labs-async-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent, #d8f2a2);
+  box-shadow: 0 0 10px var(--accent, #d8f2a2);
+  animation: labs-async-pulse 1.3s ease-in-out infinite;
+}
+
+@keyframes labs-async-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.4; transform: scale(0.78); }
+}
+
+.labs-async-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.labs-async-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 260px;
+  padding: 4px 10px 4px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--fg);
+  font-size: 12px;
+  cursor: pointer;
+  transition: border-color 150ms ease, background-color 150ms ease, transform 150ms ease;
+}
+
+.labs-async-pill.is-running {
+  border-color: rgba(216, 242, 162, 0.45);
+  background: rgba(216, 242, 162, 0.10);
+  cursor: default;
+}
+
+.labs-async-pill.is-done {
+  border-color: rgba(108, 232, 198, 0.42);
+  background: rgba(108, 232, 198, 0.10);
+}
+
+.labs-async-pill.is-done:hover {
+  border-color: var(--accent, #d8f2a2);
+  background: rgba(216, 242, 162, 0.16);
+  transform: translateY(-1px);
+}
+
+.labs-async-pill.is-error {
+  border-color: rgba(255, 118, 128, 0.45);
+  background: rgba(255, 118, 128, 0.10);
+  color: #ffb8be;
+}
+
+.labs-async-pill img {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  object-fit: cover;
+  flex-shrink: 0;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+}
+
+.labs-async-spin {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 2px solid rgba(216, 242, 162, 0.22);
+  border-top-color: var(--accent, #d8f2a2);
+  animation: labs-spin 0.85s linear infinite;
+  flex-shrink: 0;
+}
+
+.labs-async-pill-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.labs-async-pill-time {
+  font: 700 11px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: var(--accent, #d8f2a2);
+  flex-shrink: 0;
+}
+
+/* 顶部极简沉浸栏（一键折叠抬头与 11 玩法卡片，第一屏直达工作台） */
+.labs-compact-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  flex-wrap: wrap;
+  padding: 9px 14px;
+  border-radius: 14px;
+  border: 1px solid rgba(216, 242, 162, 0.28);
+  background:
+    radial-gradient(ellipse 40% 140% at 6% 50%, rgba(216, 242, 162, 0.12), transparent 68%),
+    radial-gradient(ellipse 35% 140% at 94% 50%, rgba(108, 232, 198, 0.10), transparent 68%),
+    rgba(10, 17, 21, 0.90);
+  backdrop-filter: blur(14px);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+.labs-compact-left,
+.labs-compact-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.labs-compact-select {
+  max-width: 100%;
+  min-width: 0;
+  min-height: 34px;
+  padding: 4px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(216, 242, 162, 0.42);
+  background: rgba(15, 26, 30, 0.95);
+  color: var(--fg);
+  font-size: 13px;
+  font-weight: 650;
+  cursor: pointer;
+}
+
+.labs-compact-select:focus {
+  outline: none;
+  border-color: var(--accent, #d8f2a2);
+  box-shadow: 0 0 0 2px rgba(216, 242, 162, 0.22);
+}
+
+.labs-compact-thumb {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  object-fit: cover;
+  border: 1px solid rgba(216, 242, 162, 0.38);
+  cursor: zoom-in;
+}
+
+.labs-collapsible-header.is-collapsed {
+  display: none !important;
+}
+
+/* 全局零横向溢出防护：防止任何子模块宽元素或横向滚动条撑爆外层 Grid */
+.labs-diorama-split,
+.labs-era-top-grid,
+.labs-info-top-grid,
+.labs-era-cinema,
+.labs-diorama-cinema,
+.labs-magic-playbooks,
+.labs-magic-output-grid {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.labs-diorama-split > *,
+.labs-era-top-grid > *,
+.labs-info-top-grid > *,
+.labs-era-cinema > *,
+.labs-diorama-cinema > *,
+.labs-magic-playbooks > *,
+.labs-magic-output-grid > * {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.labs-diorama-split {
+  grid-template-columns: minmax(0, 1fr) minmax(290px, 355px) !important;
+}
+
+@media (max-width: 1080px) {
+  .labs-diorama-split,
+  .labs-era-cinema,
+  .labs-diorama-cinema,
+  .labs-magic-output-grid {
+    grid-template-columns: minmax(0, 1fr) !important;
+  }
+}
+
+/* 全局固定悬浮生图动画 HUD & 醒目错误通知系统（无论滚动到何处 100% 可见） */
+.labs-floating-hud {
+  position: fixed;
+  right: 18px;
+  bottom: 16px;
+  z-index: 9990;
+  display: grid;
+  gap: 8px;
+  width: min(330px, calc(100vw - 28px));
+  pointer-events: none;
+}
+
+.labs-floating-card {
+  pointer-events: auto;
+  position: relative;
+  overflow: hidden;
+  display: grid;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: 15px;
+  border: 1px solid rgba(216, 242, 162, 0.48);
+  background: linear-gradient(145deg, rgba(12, 24, 28, 0.96), rgba(8, 14, 18, 0.98));
+  color: var(--fg, #eef6f3);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.68), 0 0 0 1px rgba(216, 242, 162, 0.14);
+  backdrop-filter: blur(16px);
+  animation: labs-hud-in 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes labs-hud-in {
+  from { opacity: 0; transform: translateY(14px) scale(0.97); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+.labs-floating-card.is-running::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  height: 3px;
+  background: linear-gradient(90deg, transparent, #6ce8c6, #d8f2a2, #6ce8c6, transparent);
+  background-size: 220% 100%;
+  animation: labs-hud-shimmer 1.6s linear infinite;
+}
+
+@keyframes labs-hud-shimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+
+.labs-floating-card.is-error {
+  border-color: rgba(255, 107, 118, 0.78);
+  background: linear-gradient(145deg, rgba(44, 14, 19, 0.96), rgba(22, 9, 12, 0.98));
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.72), 0 0 24px rgba(255, 95, 109, 0.25);
+}
+
+.labs-floating-card.is-success {
+  border-color: rgba(108, 232, 198, 0.68);
+  background: linear-gradient(145deg, rgba(11, 34, 30, 0.96), rgba(8, 18, 20, 0.98));
+}
+
+.labs-floating-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.labs-floating-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.labs-floating-close {
+  border: none;
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--muted, #a7b8b3);
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  cursor: pointer;
+  font-size: 14px;
+  line-height: 1;
+}
+
+.labs-floating-close:hover {
+  background: rgba(255, 255, 255, 0.18);
+  color: #ffffff;
+}
+
+.labs-floating-rows {
+  display: grid;
+  gap: 6px;
+}
+
+.labs-floating-task {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.05);
+  font-size: 12px;
+}
+
+.labs-floating-task-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.labs-floating-task-left span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.labs-floating-thumb-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  cursor: pointer;
+}
+
+.labs-floating-thumb-row img {
+  width: 48px;
+  height: 48px;
+  border-radius: 9px;
+  object-fit: cover;
+  border: 1px solid rgba(216, 242, 162, 0.45);
+  flex-shrink: 0;
+}
+
+/* AI 实时流式输出打字机预览框 */
+.labs-stream-preview {
+  max-height: 132px;
+  overflow-y: auto;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid rgba(108, 232, 198, 0.28);
+  background: rgba(5, 11, 14, 0.86);
+  color: #cff8eb;
+  font: 500 11.5px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, "PingFang SC", monospace;
+  white-space: pre-wrap;
+  word-break: break-word;
+  scrollbar-width: thin;
+}
+
+.labs-stream-cursor {
+  display: inline-block;
+  width: 7px;
+  height: 12px;
+  margin-left: 2px;
+  vertical-align: -2px;
+  background: var(--accent, #d8f2a2);
+  animation: labs-cursor-blink 0.85s steps(2, start) infinite;
+}
+
+@keyframes labs-cursor-blink {
+  0%, 49% { opacity: 1; }
+  50%, 100% { opacity: 0; }
+}
+
+@media (max-width: 760px) {
+  .labs-compact-left, .labs-compact-right {
+    max-width: 100%;
+  }
+  .labs-empty-stage {
+    max-width: 100%;
+    min-width: 0;
+    padding: 16px;
+    overflow-wrap: anywhere;
+  }
+  .labs-switcher {
+    grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+  }
+}

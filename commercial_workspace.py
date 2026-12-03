@@ -433,9 +433,15 @@ def submit_jobs(db, owner, body, *, upscale_method=None):
     requests = body.get("requests")
     if not isinstance(requests, list) or not requests:
         raise CommercialError(400, "请提交至少一个任务。")
-    if len(requests) > 12 and (len(requests) > ppt_documents.MAX_OUTPUT_SLIDES or
-            not all(isinstance(item, dict) and item.get("scope") == "ppt" for item in requests)):
-        raise CommercialError(400, "一次可提交 1 至 12 个任务。")
+    if len(requests) > 12:
+        is_ppt_batch = len(requests) <= ppt_documents.MAX_OUTPUT_SLIDES and all(
+            isinstance(item, dict) and item.get("scope") == "ppt" for item in requests)
+        is_ip_kit = len(requests) <= 18 and all(
+            isinstance(item, dict) and item.get("scope") == "image" and isinstance(item.get("context"), dict)
+            and item["context"].get("documentId") == "creative-labs" and item["context"].get("tool") == "ip_kit"
+            for item in requests)
+        if not (is_ppt_batch or is_ip_kit):
+            raise CommercialError(400, "普通批次一次可提交 1 至 12 个任务，IP 物料套装最多 18 个。")
     records = []
     for item in requests:
         if not isinstance(item, dict):
@@ -949,17 +955,23 @@ def conversation(db, owner, identifier, method):
     return {"conversation": dict(row), "messages": messages}
 
 
+def existing_chat_reply(turn, labs_plan=False):
+    if labs_plan and turn["status"] == "failed":
+        raise CommercialError(422, "上次策划已明确失败，您可以重新发起。")
+    if turn["status"] != "succeeded" and not (turn["status"] == "unknown" and turn["reply"]):
+        raise CommercialError(409, "这条消息已提交，请刷新对话核对结果。")
+    return turn["reply"]
+
+
 def start_chat(db, owner, identifier, body, *, system=None, max_output=4096, label="AI 对话",
                include_history=False, extra_input=0, asset_ids=None, capability="text", context_history=None,
-               search_planning=False, memory_scope=None, max_prompt=12000):
+               search_planning=False, memory_scope=None, max_prompt=12000, labs_plan=False):
     row = owned_conversation(db, owner, identifier)
     prompt = text(body.get("text"), "消息", max_prompt)
     request = text(body.get("requestId"), "请求号", 80)
     existing = db.execute("SELECT * FROM chat_turns WHERE conversation=? AND request_id=?", (identifier, request)).fetchone()
     if existing:
-        if existing["status"] != "succeeded" and not (existing["status"] == "unknown" and existing["reply"]):
-            raise CommercialError(409, "这条消息已提交，请刷新对话核对结果。")
-        return None, existing["reply"], existing
+        return None, existing_chat_reply(existing, labs_plan), existing
     if db.execute("SELECT 1 FROM chat_turns WHERE conversation=? AND status='running'", (identifier,)).fetchone():
         raise CommercialError(409, "请先等待上一条消息完成。")
     model = dict(provider.resolve(db, "chat", body.get("modelId"), capability))
@@ -1117,7 +1129,7 @@ def request_history(body):
 
 def chat_task(database, owner, body, message, system, label, parse=None, *, max_output=4096, emit=None, ready=None,
               research=None, research_id="", on_evidence=None, research_instruction=web_search.PPT_INSTRUCTION,
-              session_id="", image_uri=None, visual_references=(), context_history=None, on_memory=None):
+              session_id="", image_uri=None, visual_references=(), context_history=None, on_memory=None, labs_plan=False):
     request = text(body.get("requestId"), "请求号", 80)
     identifier = workbench_conversation(owner, label, session_id)
     family = 'ppt' if label.startswith('PPT') else 'poster' if label.startswith('海报') else label
@@ -1136,9 +1148,9 @@ def chat_task(database, owner, body, message, system, label, parse=None, *, max_
             extra_input += min(len(visual_references[1]), ecommerce.MAX_VISION_REFERENCES) * ecommerce.VISION_TOKEN_BUDGET
         model, previous, turn = start_chat(db, owner, identifier, {**body, "requestId": request, "text": message},
                                            system=system, max_output=max_output, label=label,
-                                           extra_input=extra_input, capability="vision" if image_uri else "text",
+                                           extra_input=extra_input, capability="vision" if image_uri or (labs_plan and visual_references) else "text",
                                            context_history=context_history, search_planning=isinstance(research, research_tools.Research),
-                                           memory_scope=memory_scope, max_prompt=MAX_WORKBENCH_PROMPT_CHARS)
+                                           memory_scope=memory_scope, max_prompt=MAX_WORKBENCH_PROMPT_CHARS, labs_plan=labs_plan)
     if ready is not None:
         ready()
     if not model:
@@ -1149,7 +1161,8 @@ def chat_task(database, owner, body, message, system, label, parse=None, *, max_
             evidence.pop("researchId", None)
             if on_evidence is not None:
                 on_evidence(evidence)
-        return (parse(previous) if parse else previous), billing_view(turn), evidence, turn["id"]
+        result = json.loads(previous) if labs_plan else (parse(previous) if parse else previous)
+        return result, billing_view(turn), evidence, turn["id"]
     receipt = {}
     chunks = []
     evidence = None
@@ -1175,6 +1188,11 @@ def chat_task(database, owner, body, message, system, label, parse=None, *, max_
         if visual_references and "vision" in model["capabilities"]:
             store, references = visual_references
             previous = ecommerce.attach_reference_images(previous, store, references)
+            if labs_plan:
+                content = previous[-1]["content"]
+                included = sum(item.get("type") == "image_url" for item in content) if isinstance(content, list) else 0
+                if included != len(references):
+                    raise CommercialError(422, "部分参考图无法读取，请重新选择后再提交。")
         streaming = emit is not None and "stream" in model["capabilities"]
         reply = provider.chat(model, previous, stream=streaming, receipt=receipt, max_output=max_output)
         if streaming:
@@ -1185,6 +1203,11 @@ def chat_task(database, owner, body, message, system, label, parse=None, *, max_
             reply = "".join(chunks)
         elif emit is not None:
             emit(reply)
+    except CommercialError as error:
+        with database() as db:
+            db.execute("BEGIN IMMEDIATE")
+            error.billing = finish_chat(db, owner, turn, "", "failed", receipt, label)
+        raise
     except provider.ProviderError as error:
         with database() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -1197,31 +1220,109 @@ def chat_task(database, owner, body, message, system, label, parse=None, *, max_
             finish_chat(db, owner, turn, "", "unknown", receipt, label)
         raise
     try:
+        if labs_plan and (not isinstance(reply, str) or not reply.strip()):
+            raise CommercialError(422, "模型未返回策划内容，请重新发起或更换模型。")
         result = parse(reply) if parse else reply
-    except CommercialError as error:
+    except Exception as error:
+        failure = error if isinstance(error, CommercialError) else CommercialError(422, "模型回复格式不正确，请重新发起或更换模型。")
         with database() as db:
             db.execute("BEGIN IMMEDIATE")
-            error.billing = finish_chat(db, owner, turn, "", "failed", receipt, label, refund_all=True)
-        raise
+            failure.billing = finish_chat(db, owner, turn, "", "failed", receipt, label, refund_all=True)
+        if failure is error:
+            raise
+        raise failure from error
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
-        billing = finish_chat(db, owner, turn, reply, "succeeded", receipt, label)
+        # Save the delivered plan with its original sources, so a retry needs no model or web access.
+        saved_reply = json.dumps(result, ensure_ascii=False) if labs_plan else reply
+        billing = finish_chat(db, owner, turn, saved_reply, "succeeded", receipt, label)
     return result, billing, evidence, turn
 
 
 POSTER_FORMATS = frozenset("main story feed portrait square product landscape wide cover banner header print".split())
+POSTER_STYLE_KEYS = frozenset("campaign minimal lifestyle studio detail festival".split())
+POSTER_BATCH_STRATEGIES = {
+    "explore": "AI 智能多维探索：每张海报从截然不同的营销切入点与视觉构图展开（如场景氛围大片、多屏/细节功能总览、痛点强共鸣、极简大字吸睛、社群裂变/行动号召、反差创意等），让用户一次性看到多种不同路子。",
+    "styles": "同文案·多风格比稿：各张海报围绕同一核心主标题与卖点，但分别采用迥异的商业视觉风格与光影配色（如爆款大促、极简杂志、温馨生活、高级棚拍、科技质感、东方国潮等），方便用户横向选定画风。",
+    "selling_points": "同风格·多卖点套图：整套海报保持统一的视觉调性、配色与版式语言，适合系列宣发或九宫格连发；但每张海报聚焦一个不同的功能亮点、使用场景或产品页面截图。",
+    "custom": "自由定制：严格按用户要求拆分和编排每张海报的内容、风格与素材搭配。",
+}
+MAX_POSTER_REFERENCES = 12
 
 
 def poster_reference_assets(db, owner, body):
     identifiers = body.get("assetIds", [])
-    if (not isinstance(identifiers, list) or len(identifiers) > 4
+    if (not isinstance(identifiers, list) or len(identifiers) > MAX_POSTER_REFERENCES
             or any(not isinstance(item, str) for item in identifiers) or len(set(identifiers)) != len(identifiers)):
-        raise CommercialError(400, "海报参考图格式无效。")
+        raise CommercialError(400, f"海报参考图最多支持 {MAX_POSTER_REFERENCES} 张，且不能重复。")
     product = body.get("productId")
     if product is not None and product not in identifiers:
         raise CommercialError(400, "产品主图应包含在参考素材中。")
-    return [(f"{index}（{'产品主图' if item == product else '风格参考' if 'productId' in body else '用途待确认'}）",
+    return [(f"图{index}（{'产品主图' if item == product else '产品/参考素材' if 'productId' in body else '用途待确认'}）",
              owned_asset(db, owner, item, image_only=True)) for index, item in enumerate(identifiers, 1)]
+
+
+def poster_batch_plan_result(reply, *, count, asset_count, default_format="feed"):
+    raw = _extract_json_payload(reply, (dict, list))
+    if isinstance(raw, list):
+        summary = ""
+        cards_raw = raw
+    elif isinstance(raw, dict):
+        summary = text(raw.get("summary", ""), "策划总结", 400, 0) if isinstance(raw.get("summary"), str) else ""
+        cards_raw = raw.get("cards") if isinstance(raw.get("cards"), list) else raw.get("items")
+    else:
+        raise CommercialError(422, "AI 返回的套图策划格式无法识别，请重试。")
+    if not isinstance(cards_raw, list) or not cards_raw:
+        raise CommercialError(422, "AI 未返回有效的海报提案卡片，请重试。")
+    fallback_format = default_format if default_format in POSTER_FORMATS else "feed"
+    cards = []
+    for idx, item in enumerate(cards_raw[:max(1, count)], 1):
+        if not isinstance(item, dict):
+            continue
+        angle = text(str(item.get("angle") or item.get("tag") or f"方向 {idx}"), "创意维度", 28, 0) or f"方向 {idx}"
+        title = text(str(item.get("title") or ""), "主标题", 36, 0)
+        subtitle = text(str(item.get("subtitle") or ""), "副标题", 64, 0)
+        badge = text(str(item.get("badge") or item.get("date") or ""), "角标", 32, 0)
+        style_key = str(item.get("styleKey") or item.get("style") or "campaign").strip()
+        if style_key not in POSTER_STYLE_KEYS:
+            style_key = "campaign"
+        fmt = str(item.get("formatId") or item.get("format") or fallback_format).strip()
+        if fmt not in POSTER_FORMATS:
+            fmt = fallback_format
+        raw_indexes = item.get("imageIndexes")
+        selected = []
+        if isinstance(raw_indexes, list) and asset_count > 0:
+            for num in raw_indexes:
+                try:
+                    n = int(num)
+                except (TypeError, ValueError):
+                    continue
+                if 1 <= n <= asset_count and n not in selected:
+                    selected.append(n)
+        if not selected and asset_count > 0:
+            selected = [((idx - 1) % asset_count) + 1]
+        prompt = text(str(item.get("prompt") or ""), "画面构图描述", 2000, 0)
+        if not prompt and not title:
+            continue
+        cards.append({
+            "angle": angle,
+            "title": title,
+            "subtitle": subtitle,
+            "badge": badge,
+            "styleKey": style_key,
+            "formatId": fmt,
+            "imageIndexes": selected,
+            "prompt": prompt or f"围绕「{title}」打造极具视觉冲击力的商业宣传海报，突出参考图主体与高级平面排版。",
+        })
+    if not cards:
+        raise CommercialError(422, "AI 未生成可用的海报方案，请重试。")
+    return {"summary": summary, "cards": cards}
+
+
+def parse_json_object(raw):
+    if isinstance(raw, dict):
+        return raw
+    return _extract_json_payload(raw, (dict,))
 
 
 def poster_advisor_message(db, owner, body, *, references=None):

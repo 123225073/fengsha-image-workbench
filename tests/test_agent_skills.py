@@ -57,7 +57,8 @@ class AgentSkillTests(unittest.TestCase):
         result = agent.skill_catalog()
         self.assertEqual(result["agent"]["instructions"], agent.SYSTEM)
         self.assertEqual({item["id"] for item in result["agent"]["tools"]}, set(image_tools.TOOLS) | {image_tools.ANIMATION_TOOL})
-        self.assertEqual(len(result["skills"]), 5)
+        self.assertCountEqual([item["id"] for item in result["skills"]],
+                              ["auto", "studio", "set", "campaign", "detail", "sticker"])
         for skill in result["skills"]:
             if skill["id"] != "auto":
                 self.assertEqual(skill["instructions"], ecommerce.instructions(skill["id"]))
