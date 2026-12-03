@@ -975,6 +975,7 @@ function posterView() {
         </div>
         <div class="row poster-stage-actions">
           ${effectiveTab !== "reference" && effectiveTab !== "batch" && results.length > 1 ? `<button type="button" class="btn btn-ghost poster-view-toggle" data-action="poster-gallery-mode" data-value="${galleryMode === "grid" ? "focus" : "grid"}">${galleryMode === "grid" ? "切回大图精看" : "网格平铺全部"}</button>` : ""}
+          ${completed.length && approvedResults.length ? button(`打包全部 (${completed.length})`, "export-poster", "", "ghost", ui.uploading ? "disabled" : "") : ""}
           ${approvedResults.length
             ? button(`打包定稿 (${approvedResults.length})`, "poster-export-approved", "", "primary", ui.uploading ? "disabled" : "")
             : (completed.length ? button(`打包下载 (${completed.length})`, "export-poster", "", "secondary", ui.uploading ? "disabled" : "") : "")}
@@ -1754,6 +1755,9 @@ function posterBatchMatrixStage(poster, batch, planningBusy) {
   const estCost = currentModel ? points(currentModel.price * selectedCards.length) : "—";
   const queueRunning = stats.activeCount > 0 || stats.queuedCount > 0;
   const allSelected = cards.length > 0 && selectedCards.length === cards.length;
+  const doneCards = cards.filter(c => Boolean(posterBatchCardAsset(c).asset));
+  const selectedDoneCards = doneCards.filter(c => c.selected !== false);
+  const downloadBatchCount = selectedDoneCards.length || doneCards.length;
 
   if (!cards.length && !posterBatchStream.active) {
     return `<div class="poster-batch-empty">
@@ -1794,6 +1798,7 @@ function posterBatchMatrixStage(poster, batch, planningBusy) {
       <div class="row poster-batch-bar-actions">
         <button type="button" class="btn btn-ghost" data-action="poster-batch-select-all" data-value="${allSelected ? "0" : "1"}">${allSelected ? "取消全选" : "全选"}</button>
         <button type="button" class="btn btn-secondary" data-action="poster-batch-add-manual">＋ 加 1 张</button>
+        ${downloadBatchCount ? `<button type="button" class="btn btn-secondary" data-action="poster-batch-download" ${ui.uploading ? "disabled" : ""}>📦 批量下载 (${downloadBatchCount})</button>` : ""}
         ${stats.failedCount ? `<button type="button" class="btn btn-secondary" data-action="poster-batch-retry-failed">↻ 重试失败 (${stats.failedCount})</button>` : ""}
         ${queueRunning
           ? `<button type="button" class="btn btn-secondary" data-action="poster-batch-toggle-pause">${stats.paused ? "▶ 继续队列" : "⏸ 暂停队列"}</button>
@@ -2442,5 +2447,50 @@ function syncPosterBatchQueue(jobs) {
   }
   if (posterBatchRuntime.queuedIds.length && !posterBatchRuntime.paused && posterBatchRuntime.documentId === poster.documentId) {
     posterBatchPumpQueue();
+  }
+}
+
+async function downloadPosterBatchZip() {
+  if (ui.uploading) return notify("正在处理素材，请稍等。");
+  const poster = state.poster;
+  const batch = posterBatchState(poster);
+  const ready = batch.cards
+    .map((card, idx) => ({card, idx: idx + 1, ...posterBatchCardAsset(card)}))
+    .filter(item => item.asset);
+  if (!ready.length) return notify("本套还没有已生成的海报可供下载。");
+  const picked = ready.filter(item => item.card.selected !== false);
+  const targets = picked.length ? picked : ready;
+  const owner = identity;
+  ui.uploading = true;
+  if (ui.route === "poster") render();
+  try {
+    const entries = [];
+    const usedNames = new Set();
+    for (const {card, idx, asset} of targets) {
+      const format = posterFormatById(card.formatId || batch.formatId);
+      const descriptor = posterOutput(format, asset);
+      const blob = await workspaceMedia.getBlob(descriptor);
+      if (owner !== identity || poster !== state.poster) return;
+      const cleanPart = s => String(s || "").replace(/[\\/:*?"<>|]/g, "_").trim().slice(0, 24);
+      const base = [String(idx).padStart(2, "0"), cleanPart(card.angle), cleanPart(card.title)].filter(Boolean).join("-");
+      let name = `${base || `海报-${idx}`}.png`;
+      let suffix = 2;
+      while (usedNames.has(name)) {
+        name = `${base || `海报-${idx}`}-${suffix++}.png`;
+      }
+      usedNames.add(name);
+      entries.push({name, blob});
+    }
+    const zip = await workspaceRaster.zip(entries);
+    if (owner !== identity || poster !== state.poster) return;
+    await workspaceMedia.download({filename: `${posterFilename()}-套图-${entries.length}张.zip`, render: () => zip});
+    notify(`已打包下载 ${entries.length} 张套图海报。`);
+  } catch (error) {
+    notify(error.message || "打包下载套图失败，请稍后重试。");
+  } finally {
+    if (owner === identity) {
+      ui.uploading = false;
+      if (ui.route === "poster") render();
+    }
   }
 }

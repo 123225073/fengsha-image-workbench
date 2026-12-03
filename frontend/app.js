@@ -3381,6 +3381,7 @@ const actions = {
   "poster-batch-add-manual": () => posterBatchAddManualCard(),
   "poster-batch-run": () => posterBatchStartQueue(),
   "poster-batch-run-single": value => posterBatchStartQueue(value),
+  "poster-batch-download": () => downloadPosterBatchZip(),
   "poster-batch-reroll-card": value => posterBatchPlan("reroll-card", value),
   "poster-batch-remove-card": value => {
     const batch = posterBatchState();
