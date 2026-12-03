@@ -1290,8 +1290,8 @@ def poster_document_context(db, assets_dir, owner, body):
         if not file_path.is_file():
             continue
         try:
-            content = ppt_documents.extract_document(asset["name"], file_path.read_bytes())
-        except ppt_documents.DocumentError as error:
+            content = documents.extract_document(asset["name"], file_path.read_bytes())
+        except documents.DocumentError as error:
             raise CommercialError(400, str(error)) from error
         merged = (content if isinstance(content, str) else "").strip()
         if not merged:
